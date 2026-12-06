@@ -2,15 +2,23 @@
 
 A GPU vector search engine for retrieval-augmented generation, written from scratch in CUDA for the Parallel Architecture & GPU Programming course. The full plan is in [`../WarpRAG-Build-Plan.md`](../WarpRAG-Build-Plan.md).
 
-**Status: Phase 0 (setup, baselines, RAG vertical slice).** The WarpRAG CUDA engines arrive in Phases 1–4.
+**Status:**
+- Phase 0 (setup, baselines, RAG vertical slice): done and verified on a Kaggle T4.
+- Phase 1 (CUDA brute force: tiled distance + warp-select top-k): written; next step is running it on Kaggle.
 
 ## Layout
 
 ```
 warprag/
   kernels/      CUDA C++ (.cu), compiled at runtime by CuPy/NVRTC
-                common.cuh (shared device helpers), smoke.cu (Phase 0 toolchain check)
-  engine/       cuda_loader.py: loads kernels, template instantiation, smoke test
+                common.cuh   shared device helpers + warp-select queue (LaneQueue, warp_merge_write)
+                smoke.cu     Phase 0 toolchain check
+                distance.cu  row norms + shared-memory tiled distance kernel (Phase 1)
+                topk.cu      warp-select top-K, one warp per (row, split) (Phase 1)
+                merge.cu     merge partial top-K lists per query (Phase 1, reused later)
+  engine/       cuda_loader.py  loads kernels, template instantiation, smoke test
+                ops.py          Python launchers for every kernel
+                brute.py        CudaBruteForce: two-step exact search (tiled or cuBLAS distances)
   baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
   bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style
   rag/          build_corpus, embed, generate, pipeline
@@ -73,6 +81,28 @@ Data is cached in `/kaggle/working/data` (override with `WARPRAG_DATA`), results
 | Baseline numbers saved | `results/sift1m/baselines.csv`, `build_baselines.csv` |
 | First plot from the benchmark CSV | `results/sift1m/fig_qps_vs_batch.png`, `fig_recall_qps.png` |
 | RAG app answers a question end to end | `python -m rag.pipeline "..."` or the dashboard's Chatbot tab |
+
+## Phase 1 checklist
+
+| Done when | How to check |
+|---|---|
+| Warp-select top-K matches NumPy for K = 1, 10, 16, 32, 64, any row length, with splits and ties | `pytest tests/test_topk.py` |
+| Top-K queues stay in registers (no spills for K ≤ 32) | `test_topk_queue_stays_in_registers`; `results/<ds>/kernel_resources.csv` (`local_size_bytes` = 0) |
+| Recall@10 ≥ 0.999 on SIFT1M | `test_sift1m_recall`; `run_bench --sections brute` prints `[PASS] warprag-twostep ...` |
+| Single-query time compared with the memory-bound estimate (512 MB ÷ 320 GB/s ≈ 1.6 ms) | `run_bench --sections brute` prints both, plus achieved GB/s |
+| RAG app runs on our own CUDA brute force | `python -m rag.pipeline "..." --engine warprag-twostep` (now the default engine) |
+
+```bash
+python -m pytest tests/test_topk.py tests/test_brute.py -q -p no:warnings
+```
+
+```bash
+python -m bench.run_bench --dataset sift1m --sections brute --quick && python -m bench.plots --dataset sift1m
+```
+
+**How the two-step engine works.** Step 1, the distance kernel, writes `‖x‖² − 2q·x` for one chunk of the database. Step 2, the top-k kernel, reads that chunk back and keeps the best K per query. The chunk size comes from `mem_budget_gb` (default 1 GB), so 4,096 queries × 1M vectors never needs a 16 GB buffer.
+
+When there are few queries, each row is also split across many warps, so a single query still keeps all 40 SMs busy. Each chunk or split produces a partial top-K list, and `merge.cu` reduces those lists per query. The `‖q‖²` term is added back at the end, so the returned distances are true squared L2.
 
 ## Benchmark protocol
 

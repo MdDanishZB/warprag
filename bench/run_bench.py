@@ -157,7 +157,55 @@ def section_baselines(ds, args, out: Path) -> None:
         print(f"  [{verdict}] FAISS-GPU Flat recall@10 = {worst:.4f} (target >= 0.999)")
 
 
-SECTIONS = {"baselines": section_baselines}
+# ---------------------------------------------------------------- section: brute (Phase 1)
+T4_PEAK_BW_GBS = 320.0
+
+
+def section_brute(ds, args, out: Path) -> None:
+    """WarpRAG two-step brute force (tiled kernel and cuBLAS variant) on the same protocol."""
+    from engine import ops
+    from engine.brute import CudaBruteForce
+
+    res = ops.topk_resources()
+    pd.DataFrame(res).to_csv(out / "kernel_resources.csv", index=False)
+    spills = [r["kernel"] for r in res if r.get("local_size_bytes", 0) > 0]
+    print(f"  kernel resources -> kernel_resources.csv; local-memory use (spills) in: {spills or 'none'}")
+
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq, gt = to_device(ds.xq[:nq]), ds.gt[:nq]
+    batches = [b for b in args.batches if b <= nq]
+    db_bytes = ds.xb.shape[0] * ds.dim * 4
+    rows, builds = [], []
+    for make in (lambda: CudaBruteForce("tiled"), lambda: CudaBruteForce("cublas")):
+        s = make()
+        builds.append(build_timed(s, ds.xb))
+        for b in batches:
+            r = _row(s, {"nprobe": np.nan}, measure_throughput(s, xq, gt, k, b, args.repeat))
+            calls = -(-nq // b)
+            # Compulsory traffic only: the database is read at least once per call.
+            r["db_read_gbs"] = db_bytes * calls / (r["total_ms"] / 1e3) / 1e9
+            rows.append(r)
+            _print(r)
+        del s
+        free_gpu_memory()
+
+    _write(rows, out / "brute_batch.csv")
+    _write(builds, out / "build_brute.csv")
+
+    one = [r for r in rows if r["batch"] == 1 and r["method"] == "warprag-twostep"]
+    if one:
+        ms = one[0]["total_ms"] / one[0]["n_queries"]
+        est = db_bytes / (T4_PEAK_BW_GBS * 1e9) * 1e3
+        print(f"  single query: {ms:.2f} ms measured vs {est:.2f} ms memory-bound estimate "
+              f"({db_bytes / 2**20:.0f} MB at {T4_PEAK_BW_GBS:.0f} GB/s) "
+              f"-> {one[0]['db_read_gbs']:.0f} GB/s achieved")
+    worst = min((r["recall10"] for r in rows if r["method"] == "warprag-twostep"), default=None)
+    if worst is not None:
+        print(f"  [{'PASS' if worst >= 0.999 else 'CHECK'}] warprag-twostep recall@10 = {worst:.4f} "
+              f"(target >= 0.999)")
+
+
+SECTIONS = {"baselines": section_baselines, "brute": section_brute}
 
 
 # ---------------------------------------------------------------- main

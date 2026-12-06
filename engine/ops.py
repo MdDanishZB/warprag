@@ -1,0 +1,131 @@
+"""Thin Python launchers for the CUDA kernels in kernels/*.cu (CuPy arrays in, CuPy arrays out).
+
+Each function picks the grid/block shape, converts scalars to the exact C
+types the kernel expects (np.int32), and allocates outputs. The engines in
+engine/brute.py (and later fused.py, ivf.py) are built only from these.
+"""
+from __future__ import annotations
+
+import math
+from functools import lru_cache
+
+import cupy as cp
+import numpy as np
+
+from baselines.common import to_cupy
+from engine.cuda_loader import get_kernel, kernel_resources
+
+KS = (1, 10, 16, 32, 64)  # compiled top-K sizes (template instantiations)
+WARP = 32
+THREADS = 256             # threads per block for warp-per-item kernels (8 warps)
+TILE = 16                 # must match DT in distance.cu
+
+
+def pick_K(k: int) -> int:
+    """Smallest compiled K >= k."""
+    for K in KS:
+        if k <= K:
+            return K
+    raise ValueError(f"k={k} is larger than the largest compiled K ({KS[-1]})")
+
+
+@lru_cache(maxsize=None)
+def sm_count() -> int:
+    return int(cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["multiProcessorCount"])
+
+
+def as_f32(x) -> cp.ndarray:
+    return cp.ascontiguousarray(to_cupy(x, cp.float32))
+
+
+def _warp_grid(n_warps: int) -> tuple:
+    return ((n_warps * WARP + THREADS - 1) // THREADS,)
+
+
+def _i32(v) -> np.int32:
+    return np.int32(v)
+
+
+# ---------------------------------------------------------------- distances
+def row_norms(X: cp.ndarray) -> cp.ndarray:
+    n, dim = X.shape
+    out = cp.empty(n, dtype=cp.float32)
+    if n:
+        get_kernel("distance.cu", "row_norms")(_warp_grid(n), (THREADS,), (X, _i32(n), _i32(dim), out))
+    return out
+
+
+def l2_distance_tiled(Q: cp.ndarray, X: cp.ndarray, xnorm: cp.ndarray, D: cp.ndarray) -> None:
+    """D (nq x nx, contiguous) = ||x||^2 - 2 q.x with the shared-memory tiled kernel."""
+    nq, dim = Q.shape
+    nx = X.shape[0]
+    grid_y = math.ceil(nq / TILE)
+    if grid_y > 65535:
+        raise ValueError("too many queries in one call for the tiled kernel (max 1,048,560)")
+    get_kernel("distance.cu", "l2_dist_tiled")(
+        (math.ceil(nx / TILE), grid_y), (TILE, TILE),
+        (Q, X, xnorm, _i32(nq), _i32(nx), _i32(dim), D))
+
+
+_minus2_plus_norm = None
+
+
+def l2_distance_cublas(Q: cp.ndarray, X: cp.ndarray, xnorm: cp.ndarray, D: cp.ndarray) -> None:
+    """Same result as l2_distance_tiled, with the q.x product done by cuBLAS SGEMM."""
+    global _minus2_plus_norm
+    if _minus2_plus_norm is None:
+        _minus2_plus_norm = cp.ElementwiseKernel(
+            "raw float32 xnorm, int32 nx", "float32 d",
+            "d = xnorm[i % nx] - 2.0f * d", "wr_minus2_plus_norm")
+    cp.matmul(Q, X.T, out=D)
+    _minus2_plus_norm(xnorm, _i32(X.shape[0]), D)
+
+
+# ---------------------------------------------------------------- top-k
+def choose_nsplit(nrows: int, ncols: int, min_cols: int = 256) -> int:
+    """Splits per row so that rows * splits fills every SM with warps (32 per SM)."""
+    target = sm_count() * 32
+    if nrows >= target:
+        return 1
+    return max(1, min(math.ceil(target / nrows), ncols // min_cols))
+
+
+def topk_rows(D: cp.ndarray, K: int, pd: cp.ndarray, pi: cp.ndarray, *, nsplit: int = 1,
+              id_offset: int = 0, part_base: int = 0, total_parts: int = 1) -> None:
+    """Warp-select top-K of each row of D (nrows x ncols, contiguous) into partial lists."""
+    nrows, ncols = D.shape
+    get_kernel("topk.cu", f"topk_rows<{K}>")(
+        _warp_grid(nrows * nsplit), (THREADS,),
+        (D, _i32(nrows), _i32(ncols), _i32(nsplit), _i32(id_offset), _i32(part_base),
+         _i32(total_parts), pd, pi))
+
+
+def merge_partials(pd: cp.ndarray, pi: cp.ndarray, offsets: cp.ndarray, K: int, kin: int | None = None):
+    """Query q's partial lists are offsets[q]..offsets[q+1]-1 (each `kin` long). Returns (nq,K) D, I."""
+    nq = offsets.shape[0] - 1
+    kin = K if kin is None else kin
+    out_d = cp.empty((nq, K), dtype=cp.float32)
+    out_i = cp.empty((nq, K), dtype=cp.int32)
+    get_kernel("merge.cu", f"merge_partials<{K}>")(
+        _warp_grid(nq), (THREADS,),
+        (pd, pi, cp.ascontiguousarray(offsets, dtype=cp.int32), _i32(nq), _i32(kin), out_d, out_i))
+    return out_d, out_i
+
+
+def merge_uniform(pd: cp.ndarray, pi: cp.ndarray, K: int):
+    """Merge when every query has the same number of partial lists: pd is (nq, parts, K)."""
+    nq, parts = pd.shape[0], pd.shape[1]
+    offsets = cp.arange(nq + 1, dtype=cp.int32) * parts
+    return merge_partials(pd, pi, offsets, K)
+
+
+# ---------------------------------------------------------------- diagnostics
+def topk_resources() -> list[dict]:
+    """Registers / local memory per compiled K. local_size_bytes > 0 means the queue spilled."""
+    rows = []
+    for K in KS:
+        for fname, name in (("topk.cu", f"topk_rows<{K}>"), ("merge.cu", f"merge_partials<{K}>")):
+            rows.append({"kernel": name, "K": K, **kernel_resources(get_kernel(fname, name))})
+    for fname, name in (("distance.cu", "l2_dist_tiled"), ("distance.cu", "row_norms")):
+        rows.append({"kernel": name, "K": None, **kernel_resources(get_kernel(fname, name))})
+    return rows

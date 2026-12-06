@@ -3,8 +3,9 @@
     python -m rag.pipeline "Who invented the telephone?"
     python -m rag.pipeline "Who invented the telephone?" --engine faiss-flat-gpu --no-llm
 
-Phase 0 engines: PyTorch brute force (the starting point) and FAISS. Later phases
-register the WarpRAG engines in ENGINE_FACTORIES; nothing else changes.
+Engines: WarpRAG two-step CUDA brute force (Phase 1, the default), PyTorch brute
+force (the Phase 0 starting point) and FAISS. Later phases register more
+WarpRAG engines in ENGINE_FACTORIES; nothing else changes.
 """
 from __future__ import annotations
 
@@ -25,6 +26,11 @@ from rag.build_corpus import load_passages  # noqa: E402
 from rag.embed import embed_query, embeddings_path  # noqa: E402
 
 
+def _warprag_twostep():
+    from engine.brute import CudaBruteForce
+    return CudaBruteForce("tiled")
+
+
 def _torch_bf():
     from baselines.torch_bf import TorchBruteForce
     return TorchBruteForce()
@@ -37,10 +43,11 @@ def _faiss_flat():
 
 # name -> zero-argument factory returning an unbuilt searcher
 ENGINE_FACTORIES = {
+    "warprag-twostep": _warprag_twostep,
     "torch-flat-gpu": _torch_bf,
     "faiss-flat-gpu": _faiss_flat,
 }
-DEFAULT_ENGINE = "torch-flat-gpu"
+DEFAULT_ENGINE = "warprag-twostep"
 
 
 class RAGPipeline:
