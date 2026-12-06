@@ -1,0 +1,104 @@
+"""WarpRAG approximate search: IVF-Flat index built and searched on the GPU (Phase 3).
+
+Build
+  1. k-means on a training sample (engine/kmeans.py) -> nlist centroids
+  2. assign every database vector to its nearest centroid (fused kernel, K=1)
+  3. ivf_count -> exclusive_scan (list offsets) -> ivf_scatter: every list
+     becomes one contiguous block of vectors, with the original ids alongside
+
+Search (per batch of queries)
+  1. coarse search: the nprobe nearest centroids of each query (fused kernel, K=nprobe)
+  2. scan the probed lists: ivf_scan_naive, one block per (query, list)
+  3. merge each query's nprobe partial top-K lists (merge.cu)
+
+Only nprobe of the nlist lists are read, e.g. 16 / 1024 = 1.6% of the
+database, at the cost of missing neighbours that fell into lists not probed
+(recall < 1). nprobe trades recall for speed.
+"""
+from __future__ import annotations
+
+import time
+
+import cupy as cp
+import numpy as np
+
+from engine import ops
+from engine.fused import fused_search
+from engine.kmeans import assign_nearest, train_kmeans
+
+
+class CudaIVF:
+    device = "cuda"
+    includes_transfer = False
+
+    def __init__(self, nlist: int = 1024, nprobe: int = 16, train_size: int = 200_000,
+                 niter: int = 20, seed: int = 1234, mode: str = "naive"):
+        if mode != "naive":
+            raise ValueError("Phase 3 implements mode='naive' (the chunked scan comes in Phase 4)")
+        self.nlist, self.nprobe, self.train_size, self.niter, self.seed = nlist, nprobe, train_size, niter, seed
+        self.mode = mode
+        self.name = f"warprag-ivf-{mode}"
+        self.last_profile: dict | None = None
+
+    # ------------------------------------------------------------ build
+    def build(self, xb) -> None:
+        t0 = time.perf_counter()
+        X = ops.as_f32(xb)
+        n = X.shape[0]
+        rng = np.random.default_rng(self.seed)
+        sample = X[cp.asarray(np.sort(rng.choice(n, min(self.train_size, n), replace=False)))]
+        self.centroids, self.kmeans_stats = train_kmeans(sample, self.nlist, self.niter, self.seed)
+        self.cnorm = ops.row_norms(self.centroids)
+        del sample
+        t1 = time.perf_counter()
+
+        assign, _ = assign_nearest(X, self.centroids, self.cnorm)
+        counts = ops.ivf_count(assign, self.nlist)
+        self.list_off = ops.exclusive_scan(counts)
+        self.Xl, self.norm_l, self.ids = ops.ivf_scatter(X, ops.row_norms(X), assign, self.list_off)
+        cp.cuda.Device().synchronize()
+        t2 = time.perf_counter()
+        self.list_sizes = cp.asnumpy(counts).astype(np.int64)
+        self.build_stats = {"train_s": t1 - t0, "assign_scatter_s": t2 - t1, "build_s": t2 - t0,
+                            **{f"kmeans_{k}": v for k, v in self.kmeans_stats.items()
+                               if k in ("n_train", "niter")}}
+
+    def set_nprobe(self, nprobe: int) -> None:
+        self.nprobe = nprobe
+
+    def list_size_stats(self) -> dict:
+        s = self.list_sizes
+        return {"nlist": len(s), "mean": float(s.mean()), "std": float(s.std()), "min": int(s.min()),
+                "max": int(s.max()), "max_over_mean": float(s.max() / max(s.mean(), 1e-9)),
+                "empty": int((s == 0).sum())}
+
+    # ------------------------------------------------------------ search
+    def probe(self, Q: cp.ndarray, nprobe: int) -> cp.ndarray:
+        """Coarse search: ids of the nprobe nearest centroids per query, (nq, nprobe) int32."""
+        _, probes = fused_search(Q, self.centroids, self.cnorm, nprobe)
+        return cp.ascontiguousarray(probes)
+
+    def search(self, xq, k: int, nprobe: int | None = None, profile: bool = False):
+        Q = ops.as_f32(xq)
+        p = min(nprobe or self.nprobe, self.nlist)
+        if p > ops.KS[-1]:
+            raise ValueError(f"nprobe <= {ops.KS[-1]} supported (compiled top-K sizes)")
+        K = ops.pick_K(k)
+        if profile:
+            ev = [cp.cuda.Event() for _ in range(4)]
+            ev[0].record()
+        probes = self.probe(Q, p)
+        if profile:
+            ev[1].record()
+        pd, pi = ops.ivf_scan_naive(Q, self.Xl, self.norm_l, self.ids, self.list_off, probes, K)
+        if profile:
+            ev[2].record()
+        D, I = (pd[:, 0, :], pi[:, 0, :]) if p == 1 else ops.merge_uniform(pd, pi, K)
+        D = D + ops.row_norms(Q)[:, None]
+        if profile:
+            ev[3].record()
+            ev[3].synchronize()
+            self.last_profile = {"coarse_ms": cp.cuda.get_elapsed_time(ev[0], ev[1]),
+                                 "scan_ms": cp.cuda.get_elapsed_time(ev[1], ev[2]),
+                                 "merge_ms": cp.cuda.get_elapsed_time(ev[2], ev[3])}
+        return D[:, :k], I[:, :k]

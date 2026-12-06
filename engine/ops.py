@@ -177,6 +177,72 @@ def fused_topk(Q: cp.ndarray, X: cp.ndarray, xnorm: cp.ndarray, K: int, *,
     return merge_uniform(pd, pi, K)
 
 
+# ---------------------------------------------------------------- k-means + IVF build (Phase 3)
+def kmeans_update(X: cp.ndarray, assign: cp.ndarray, C: cp.ndarray) -> cp.ndarray:
+    """One Lloyd update in place on C. Returns the per-cluster counts (int32)."""
+    n, dim = X.shape
+    nlist = C.shape[0]
+    sums = cp.zeros((nlist, dim), dtype=cp.float32)
+    counts = cp.zeros(nlist, dtype=cp.int32)
+    get_kernel("kmeans.cu", "kmeans_accumulate")(
+        _warp_grid(n), (THREADS,), (X, assign, _i32(n), _i32(dim), sums, counts))
+    total = nlist * dim
+    get_kernel("kmeans.cu", "kmeans_divide")(
+        ((total + THREADS - 1) // THREADS,), (THREADS,), (C, sums, counts, _i32(nlist), _i32(dim)))
+    return counts
+
+
+def ivf_count(assign: cp.ndarray, nlist: int) -> cp.ndarray:
+    n = assign.shape[0]
+    counts = cp.zeros(nlist, dtype=cp.int32)
+    get_kernel("ivf_build.cu", "ivf_count")(((n + THREADS - 1) // THREADS,), (THREADS,),
+                                             (assign, _i32(n), counts))
+    return counts
+
+
+def exclusive_scan(x: cp.ndarray) -> cp.ndarray:
+    """out[0..n) = exclusive prefix sum of x (int32), out[n] = total. Hand-written single-block scan."""
+    n = x.shape[0]
+    out = cp.empty(n + 1, dtype=cp.int32)
+    get_kernel("ivf_build.cu", "exclusive_scan_1block")((1,), (1024,),
+                                                         (cp.ascontiguousarray(x, dtype=cp.int32), _i32(n), out))
+    return out
+
+
+def ivf_scatter(X: cp.ndarray, xnorm: cp.ndarray, assign: cp.ndarray, offsets: cp.ndarray):
+    """Reorder X so every list is contiguous. Returns (Xl, norm_l, ids)."""
+    n, dim = X.shape
+    nlist = offsets.shape[0] - 1
+    Xl = cp.empty_like(X)
+    norm_l = cp.empty(n, dtype=cp.float32)
+    ids = cp.empty(n, dtype=cp.int32)
+    cursor = cp.zeros(nlist, dtype=cp.int32)
+    get_kernel("ivf_build.cu", "ivf_scatter")(
+        _warp_grid(n), (THREADS,),
+        (X, xnorm, assign, offsets, cursor, _i32(n), _i32(dim), Xl, norm_l, ids))
+    return Xl, norm_l, ids
+
+
+# ---------------------------------------------------------------- IVF search (Phase 3)
+SCAN_WARPS = 4  # must match ivf_scan.cu
+
+
+def ivf_scan_naive(Q: cp.ndarray, Xl: cp.ndarray, norm_l: cp.ndarray, ids: cp.ndarray,
+                   list_off: cp.ndarray, probes: cp.ndarray, K: int):
+    """One block per (query, probed list). Returns partial lists pd, pi of shape (nq, nprobe, K)."""
+    nq, dim = Q.shape
+    nprobe = probes.shape[1]
+    pd = cp.empty((nq, nprobe, K), dtype=cp.float32)
+    pi = cp.empty((nq, nprobe, K), dtype=cp.int32)
+    if nq * nprobe:
+        get_kernel("ivf_scan.cu", f"ivf_scan_naive<{K}>")(
+            (nq * nprobe,), (SCAN_WARPS * WARP,),
+            (Q, Xl, norm_l, ids, list_off, cp.ascontiguousarray(probes, dtype=cp.int32),
+             _i32(nprobe), _i32(dim), pd, pi),
+            shared_mem=4 * dim)
+    return pd, pi
+
+
 # ---------------------------------------------------------------- diagnostics
 def topk_resources() -> list[dict]:
     """Registers / local memory per compiled K. local_size_bytes > 0 means the queue spilled."""
@@ -184,7 +250,8 @@ def topk_resources() -> list[dict]:
     for K in KS:
         for fname, name in (("topk.cu", f"topk_rows<{K}>"), ("merge.cu", f"merge_partials<{K}>"),
                             ("fused_topk.cu", f"fused_topk_q1<{K}>"),
-                            ("fused_topk.cu", f"fused_topk_q8<{K}>")):
+                            ("fused_topk.cu", f"fused_topk_q8<{K}>"),
+                            ("ivf_scan.cu", f"ivf_scan_naive<{K}>")):
             rows.append({"kernel": name, "K": K, **kernel_resources(get_kernel(fname, name))})
     for fname, name in (("distance.cu", "l2_dist_tiled"), ("distance.cu", "row_norms")):
         rows.append({"kernel": name, "K": None, **kernel_resources(get_kernel(fname, name))})
