@@ -1,0 +1,20 @@
+# Core (CPU-side code, tests, plots)
+numpy
+pandas
+matplotlib
+pytest
+
+# GPU (Kaggle T4 / CUDA 12)
+cupy-cuda12x
+faiss-gpu-cu12
+torch
+
+# RAG demo
+sentence-transformers
+transformers
+accelerate
+datasets
+gradio
+
+# Optional: GloVe-100 dataset
+h5py

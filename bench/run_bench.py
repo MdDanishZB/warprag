@@ -1,0 +1,219 @@
+"""WarpRAG benchmark runner.
+
+    python -m bench.run_bench --dataset sift1m --sections baselines
+    python -m bench.run_bench --dataset sift1m --sections baselines --quick
+
+Phase 0 has one section, `baselines`: NumPy (CPU), PyTorch (GPU), FAISS Flat
+and IVF-Flat (CPU and GPU). Later phases register more sections in SECTIONS.
+
+Protocol (build plan, Phase 5):
+  * throughput: the first `--max-queries` queries processed in batches of B;
+    QPS = queries / total time; recall@10 from the same run's results
+  * GPU searchers get device-resident queries, so host<->GPU transfer is not
+    timed (the `includes_transfer` column says when it is)
+  * warm-up runs first, then the median of `--repeat` runs
+  * CPU baselines run on a small query subset (`--cpu-queries`) to keep run time sane
+Results go to results/<dataset>/*.csv plus meta.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+from baselines.common import free_gpu_memory, gpu_memory_used_mb, has_gpu, to_device, to_numpy  # noqa: E402
+from bench import datasets, paths  # noqa: E402
+from bench.ground_truth import recall_at_k  # noqa: E402
+from bench.timer import synchronize, time_fn  # noqa: E402
+
+
+# ---------------------------------------------------------------- shared protocol helpers
+def run_batches(searcher, xq, k: int, batch: int) -> list:
+    out = []
+    for s in range(0, xq.shape[0], batch):
+        _, I = searcher.search(xq[s:s + batch], k)
+        out.append(I)
+    return out
+
+
+def measure_throughput(searcher, xq, gt, k: int, batch: int, repeat: int, warmup: int = 1) -> dict:
+    nq = xq.shape[0]
+    I = np.concatenate([to_numpy(i) for i in run_batches(searcher, xq, k, batch)])
+    recall = recall_at_k(I, gt[:nq], k)
+    st = time_fn(lambda: run_batches(searcher, xq, k, batch), searcher.device,
+                 warmup=warmup, repeat=repeat)
+    return {"batch": batch, "n_queries": nq, "total_ms": st.median_ms, "total_ms_std": st.std_ms,
+            "qps": nq / (st.median_ms / 1e3), "recall10": recall}
+
+
+def build_timed(searcher, xb) -> dict:
+    mem_before = gpu_memory_used_mb()
+    t0 = time.perf_counter()
+    searcher.build(xb)
+    synchronize()
+    return {"method": searcher.name, "device": searcher.device,
+            "build_s": time.perf_counter() - t0,
+            "gpu_mem_mb": gpu_memory_used_mb() - mem_before if searcher.device == "cuda" else 0.0}
+
+
+def _row(searcher, extra: dict, result: dict) -> dict:
+    return {"method": searcher.name, "device": searcher.device,
+            "includes_transfer": searcher.includes_transfer, **extra, **result}
+
+
+def _print(row: dict) -> None:
+    np_ = "" if pd.isna(row.get("nprobe")) else f" nprobe={int(row['nprobe']):>3}"
+    print(f"  {row['method']:<18}{np_} batch={row['batch']:>5}  qps={row['qps']:>12,.1f}  "
+          f"recall@10={row['recall10']:.4f}", flush=True)
+
+
+def _write(rows: list, path: Path) -> None:
+    if rows:
+        pd.DataFrame(rows).to_csv(path, index=False)
+        print(f"  wrote {path}")
+
+
+# ---------------------------------------------------------------- section: baselines
+def section_baselines(ds, args, out: Path) -> None:
+    from baselines.faiss_bf import FaissFlat, FaissIVF, faiss_status
+    from baselines.numpy_bf import NumpyBruteForce
+    from baselines.torch_bf import TorchBruteForce
+
+    print(f"FAISS: {faiss_status()}")
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq_host, gt = ds.xq[:nq], ds.gt[:nq]
+    xq_dev = to_device(xq_host) if has_gpu() else None
+    batches = [b for b in args.batches if b <= nq]
+    rows, builds = [], []
+
+    flat = [lambda: TorchBruteForce(), lambda: FaissFlat(gpu=True)]
+    if not args.no_cpu:
+        flat += [lambda: NumpyBruteForce(), lambda: FaissFlat(gpu=False)]
+    ivf = [lambda: FaissIVF(args.nlist, gpu=True)]
+    if not args.no_cpu:
+        ivf += [lambda: FaissIVF(args.nlist, gpu=False)]
+
+    def inputs(s):
+        if s.device == "cuda":
+            if xq_dev is None:
+                raise RuntimeError("no GPU")
+            return xq_dev, batches
+        qn = min(args.cpu_queries, nq)
+        return xq_host[:qn], sorted({b for b in batches if b <= qn} | {qn})
+
+    for make in flat:
+        try:
+            s = make()
+            builds.append(build_timed(s, ds.xb))
+        except Exception as e:
+            print(f"  skipped a flat baseline: {e}")
+            continue
+        xq, bs = inputs(s)
+        for b in bs:
+            r = _row(s, {"nprobe": np.nan}, measure_throughput(s, xq, gt, k, b, args.repeat))
+            rows.append(r)
+            _print(r)
+        del s
+        free_gpu_memory()
+
+    for make in ivf:
+        try:
+            s = make()
+            builds.append({**build_timed(s, ds.xb), "nlist": args.nlist})
+        except Exception as e:
+            print(f"  skipped an IVF baseline: {e}")
+            continue
+        xq, bs = inputs(s)
+        b = max(bs)
+        for p in args.nprobes:
+            s.set_nprobe(p)
+            r = _row(s, {"nprobe": p, "nlist": args.nlist},
+                     measure_throughput(s, xq, gt, k, b, args.repeat))
+            rows.append(r)
+            _print(r)
+        if s.gpu:
+            pd.DataFrame({"list": np.arange(args.nlist), "size": s.list_sizes()}).to_csv(
+                out / "cluster_sizes_faiss.csv", index=False)
+        del s
+        free_gpu_memory()
+
+    _write(rows, out / "baselines.csv")
+    _write(builds, out / "build_baselines.csv")
+
+    flat_gpu = [r for r in rows if r["method"] == "faiss-flat-gpu"]
+    if flat_gpu:
+        worst = min(r["recall10"] for r in flat_gpu)
+        verdict = "PASS" if worst >= 0.999 else "CHECK"
+        print(f"  [{verdict}] FAISS-GPU Flat recall@10 = {worst:.4f} (target >= 0.999)")
+
+
+SECTIONS = {"baselines": section_baselines}
+
+
+# ---------------------------------------------------------------- main
+def _meta(args, ds) -> dict:
+    meta = {"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "platform": paths.platform(), "dataset": repr(ds), "args": vars(args)}
+    try:
+        import torch
+        meta["torch"] = torch.__version__
+        if torch.cuda.is_available():
+            meta["gpu"] = torch.cuda.get_device_name(0)
+    except ImportError:
+        pass
+    for mod in ("cupy", "faiss"):
+        try:
+            meta[mod] = __import__(mod).__version__
+        except Exception:
+            pass
+    return meta
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", default="sift1m", help="sift1m | glove100 | synthetic:N")
+    ap.add_argument("--sections", default="baselines", help=f"comma list of {sorted(SECTIONS)}")
+    ap.add_argument("--quick", action="store_true", help="fewer queries and repeats (smoke run)")
+    ap.add_argument("--k", type=int, default=10)
+    ap.add_argument("--batches", default="1,16,256,4096")
+    ap.add_argument("--max-queries", type=int, default=4096)
+    ap.add_argument("--cpu-queries", type=int, default=100)
+    ap.add_argument("--repeat", type=int, default=5)
+    ap.add_argument("--nlist", type=int, default=1024)
+    ap.add_argument("--nprobes", default="1,2,4,8,16,32,64")
+    ap.add_argument("--no-cpu", action="store_true", help="skip the CPU baselines")
+    args = ap.parse_args(argv)
+    args.batches = [int(b) for b in args.batches.split(",")]
+    args.nprobes = [int(p) for p in args.nprobes.split(",")]
+    args.sections = [s.strip() for s in args.sections.split(",") if s.strip()]
+    if args.quick:
+        args.max_queries, args.repeat, args.cpu_queries = min(args.max_queries, 1024), 2, 32
+    unknown = set(args.sections) - set(SECTIONS)
+    if unknown:
+        ap.error(f"unknown sections {sorted(unknown)}")
+    return args
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    ds = datasets.load(args.dataset)
+    print(ds)
+    out = paths.results_dir(ds.name)
+    (out / "meta.json").write_text(json.dumps(_meta(args, ds), indent=2, default=str))
+    for sec in args.sections:
+        print(f"\n== section: {sec} ==")
+        SECTIONS[sec](ds, args, out)
+
+
+if __name__ == "__main__":
+    main()

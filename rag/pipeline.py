@@ -1,0 +1,119 @@
+"""End-to-end RAG: question -> embedding -> vector search -> passages -> LLM answer.
+
+    python -m rag.pipeline "Who invented the telephone?"
+    python -m rag.pipeline "Who invented the telephone?" --engine faiss-flat-gpu --no-llm
+
+Phase 0 engines: PyTorch brute force (the starting point) and FAISS. Later phases
+register the WarpRAG engines in ENGINE_FACTORIES; nothing else changes.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from baselines.common import to_device, to_numpy  # noqa: E402
+from bench.timer import synchronize  # noqa: E402
+from rag.build_corpus import load_passages  # noqa: E402
+from rag.embed import embed_query, embeddings_path  # noqa: E402
+
+
+def _torch_bf():
+    from baselines.torch_bf import TorchBruteForce
+    return TorchBruteForce()
+
+
+def _faiss_flat():
+    from baselines.faiss_bf import FaissFlat
+    return FaissFlat(gpu=True)
+
+
+# name -> zero-argument factory returning an unbuilt searcher
+ENGINE_FACTORIES = {
+    "torch-flat-gpu": _torch_bf,
+    "faiss-flat-gpu": _faiss_flat,
+}
+DEFAULT_ENGINE = "torch-flat-gpu"
+
+
+class RAGPipeline:
+    def __init__(self, use_llm: bool = True, llm_name: str | None = None):
+        self.passages = load_passages()
+        self.emb = np.load(embeddings_path())
+        if len(self.passages) != self.emb.shape[0]:
+            raise ValueError("passages.jsonl and embeddings.npy are out of sync; re-run rag.embed")
+        self.engines: dict = {}
+        self.engine_errors: dict = {}
+        self.generator = None
+        if use_llm:
+            from rag.generate import DEFAULT_MODEL, Generator
+            self.generator = Generator(llm_name or DEFAULT_MODEL)
+
+    def engine(self, name: str):
+        if name not in self.engines:
+            s = ENGINE_FACTORIES[name]()
+            s.build(self.emb)
+            self.engines[name] = s
+        return self.engines[name]
+
+    def available_engines(self) -> list[str]:
+        names = []
+        for name in ENGINE_FACTORIES:
+            try:
+                self.engine(name)
+                names.append(name)
+            except Exception as e:  # e.g. faiss-gpu missing
+                self.engine_errors[name] = str(e)
+        return names
+
+    def retrieve(self, question: str, engine: str = DEFAULT_ENGINE, k: int = 5) -> dict:
+        t0 = time.perf_counter()
+        q = embed_query(question)
+        t1 = time.perf_counter()
+        searcher = self.engine(engine)
+        qd = to_device(q) if searcher.device == "cuda" else q
+        synchronize()
+        t2 = time.perf_counter()
+        D, I = searcher.search(qd, k)
+        synchronize()
+        t3 = time.perf_counter()
+        ids, dists = to_numpy(I)[0], to_numpy(D)[0]
+        hits = [{**self.passages[int(i)], "distance": float(d)} for i, d in zip(ids, dists) if i >= 0]
+        return {"passages": hits, "embed_ms": (t1 - t0) * 1e3, "search_ms": (t3 - t2) * 1e3}
+
+    def ask(self, question: str, engine: str = DEFAULT_ENGINE, k: int = 5) -> dict:
+        r = self.retrieve(question, engine, k)
+        if self.generator is not None:
+            r["answer"], r["generate_ms"] = self.generator.answer(question, r["passages"])
+        else:
+            r["answer"], r["generate_ms"] = "(LLM disabled)", 0.0
+        r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
+        return r
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("question")
+    ap.add_argument("--engine", default=DEFAULT_ENGINE, choices=sorted(ENGINE_FACTORIES))
+    ap.add_argument("--k", type=int, default=5)
+    ap.add_argument("--no-llm", action="store_true")
+    a = ap.parse_args()
+    rag = RAGPipeline(use_llm=not a.no_llm)
+    rag.retrieve(a.question, a.engine, a.k)  # warm-up (builds index, loads models)
+    r = rag.ask(a.question, a.engine, a.k)
+    for i, p in enumerate(r["passages"], 1):
+        print(f"[{i}] ({p['distance']:.3f}) {p['title']}: {p['text'][:160]}...")
+    print(f"\nAnswer: {r['answer']}")
+    print(f"\nembed {r['embed_ms']:.1f} ms | search {r['search_ms']:.2f} ms | "
+          f"generate {r['generate_ms']:.0f} ms | total {r['total_ms']:.0f} ms")
+
+
+if __name__ == "__main__":
+    main()

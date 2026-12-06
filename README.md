@@ -1,0 +1,93 @@
+# WarpRAG
+
+A GPU vector search engine for retrieval-augmented generation, written from scratch in CUDA for the Parallel Architecture & GPU Programming course. The full plan is in [`../WarpRAG-Build-Plan.md`](../WarpRAG-Build-Plan.md).
+
+**Status: Phase 0 (setup, baselines, RAG vertical slice).** The WarpRAG CUDA engines arrive in Phases 1–4.
+
+## Layout
+
+```
+warprag/
+  kernels/      CUDA C++ (.cu), compiled at runtime by CuPy/NVRTC
+                common.cuh (shared device helpers), smoke.cu (Phase 0 toolchain check)
+  engine/       cuda_loader.py: loads kernels, template instantiation, smoke test
+  baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
+  bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style
+  rag/          build_corpus, embed, generate, pipeline
+  app/          dashboard.py: Gradio WarpRAG Performance Lab
+  tests/        test_phase0_cpu.py (runs anywhere), test_phase0_gpu.py (Kaggle)
+  notebooks/    kaggle_runner.ipynb
+  results/      CSVs and figures, one folder per dataset
+```
+
+## Running on Kaggle
+
+1. New notebook → *Settings → Accelerator → **GPU T4 x2***, *Internet → On*.
+2. Get the code in: push this folder to GitHub, or upload it zipped as a private Kaggle Dataset and attach it.
+3. Import `notebooks/kaggle_runner.ipynb` (*File → Import Notebook*) and run it top to bottom. To run it unattended in the background, use *Save Version → Save & Run All*.
+
+Commands the notebook runs, from inside `warprag/`:
+
+```bash
+pip install -q cupy-cuda12x faiss-gpu-cu12 sentence-transformers gradio h5py
+```
+
+```bash
+python -m engine.cuda_loader
+```
+
+```bash
+python -m pytest tests -q
+```
+
+```bash
+python -m bench.run_bench --dataset sift1m --sections baselines --quick
+```
+
+```bash
+python -m bench.plots --dataset sift1m
+```
+
+```bash
+python -m rag.build_corpus --max-passages 100000 && python -m rag.embed
+```
+
+```bash
+python -m rag.pipeline "What causes the seasons on Earth?"
+```
+
+```bash
+python -m app.dashboard --share
+```
+
+Data is cached in `/kaggle/working/data` (override with `WARPRAG_DATA`), results go to `results/<dataset>/` (override with `WARPRAG_RESULTS`).
+
+## Phase 0 checklist (from the build plan)
+
+| Done when | How to check |
+|---|---|
+| Template kernels work through CuPy `name_expressions` | `python -m engine.cuda_loader` prints `Smoke test passed` |
+| FAISS-GPU Flat recall@10 ≥ 0.999 on SIFT1M | `run_bench` prints `[PASS] FAISS-GPU Flat recall@10 = ...` |
+| Baseline numbers saved | `results/sift1m/baselines.csv`, `build_baselines.csv` |
+| First plot from the benchmark CSV | `results/sift1m/fig_qps_vs_batch.png`, `fig_recall_qps.png` |
+| RAG app answers a question end to end | `python -m rag.pipeline "..."` or the dashboard's Chatbot tab |
+
+## Benchmark protocol
+
+- GPU methods get queries that are already on the GPU, so host↔GPU copies are not in the timings. The `includes_transfer` column flags any exception, such as FAISS without `torch_utils`.
+- Each measurement does warm-up runs first, then takes the median of `--repeat` runs. `total_ms_std` records the spread.
+- Throughput is measured on the first 4,096 queries (1,024 with `--quick`), processed in batches of 1, 16, 256 and 4,096.
+- CPU baselines run on a 100-query subset. Their rows are labelled `device=cpu`.
+- All methods use FP32, the same `nlist` (1,024) and the same `nprobe` values.
+
+## Running the CPU tests locally (no GPU)
+
+```bash
+python -m pytest tests/test_phase0_cpu.py -q
+```
+
+## Troubleshooting
+
+- **`faiss_status()` shows `gpus: 0` or the import fails:** check that `faiss-gpu-cu12` matches the notebook's CUDA 12 runtime. If NumPy 2 is the conflict, try `pip install "faiss-gpu-cu12" "numpy<2"` and restart the session. As a last resort, use FAISS-CPU plus the PyTorch GPU baseline, as the build plan's risk table suggests.
+- **The SIFT1M download fails** (the FTP site is sometimes blocked): attach any Kaggle dataset that contains `sift_base.fvecs`, `sift_query.fvecs` and `sift_groundtruth.ivecs`. `bench/datasets.py` searches `/kaggle/input` for them.
+- **The GPU runs out of memory with the LLM loaded:** run benchmarks and the dashboard in separate sessions, or start the dashboard with `--no-llm`.
