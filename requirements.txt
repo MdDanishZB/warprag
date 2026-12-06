@@ -4,8 +4,9 @@ pandas
 matplotlib
 pytest
 
-# GPU (Kaggle T4 / CUDA 12)
-cupy-cuda12x
+# GPU (Kaggle T4). Kaggle preinstalls cupy-cuda13x; elsewhere pick the CuPy
+# package matching your CUDA version (cupy-cuda12x or cupy-cuda13x), never both.
+cupy-cuda13x
 faiss-gpu-cu12
 torch
 

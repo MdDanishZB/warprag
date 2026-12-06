@@ -29,8 +29,10 @@ warprag/
 Commands the notebook runs, from inside `warprag/`:
 
 ```bash
-pip install -q cupy-cuda12x faiss-gpu-cu12 sentence-transformers gradio h5py
+pip install -q faiss-gpu-cu12 sentence-transformers gradio h5py
 ```
+
+Kaggle already ships CuPy (`cupy-cuda13x`). Don't also install `cupy-cuda12x`: having two CuPy packages installed side by side triggers a warning and can break imports.
 
 ```bash
 python -m engine.cuda_loader
