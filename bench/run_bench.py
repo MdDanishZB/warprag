@@ -56,6 +56,28 @@ def measure_throughput(searcher, xq, gt, k: int, batch: int, repeat: int, warmup
             "qps": nq / (st.median_ms / 1e3), "recall10": recall}
 
 
+def measure_latency(searcher, xq, k: int, batch: int, n_calls: int = 200, warmup: int = 10) -> dict:
+    """Time `n_calls` separate search calls of `batch` queries each (CUDA events per call).
+    Returns p50 / p99 latency per call: the tail-latency view of the throughput numbers."""
+    import cupy as cp
+
+    nq = xq.shape[0]
+    starts = [(i * batch) % max(1, nq - batch + 1) for i in range(n_calls + warmup)]
+    for s in starts[:warmup]:
+        searcher.search(xq[s:s + batch], k)
+    synchronize()
+    a, b, ms = cp.cuda.Event(), cp.cuda.Event(), []
+    for s in starts[warmup:]:
+        a.record()
+        searcher.search(xq[s:s + batch], k)
+        b.record()
+        b.synchronize()
+        ms.append(cp.cuda.get_elapsed_time(a, b))
+    ms = np.asarray(ms)
+    return {"lat_p50_ms": float(np.percentile(ms, 50)), "lat_p99_ms": float(np.percentile(ms, 99)),
+            "lat_max_ms": float(ms.max()), "lat_calls": len(ms)}
+
+
 def build_timed(searcher, xb) -> dict:
     mem_before = gpu_memory_used_mb()
     t0 = time.perf_counter()
@@ -382,8 +404,103 @@ def section_ivf(ds, args, out: Path) -> None:
         print(f"  [CHECK] warprag-ivf never reached recall@10 0.95 (max {mine['recall10'].max():.4f})")
 
 
+# ---------------------------------------------------------------- section: balance (Phase 4)
+CLUSTERINGS = {
+    "kmeans": {"niter": 20},  # the normal index (Phase 3)
+    # Deliberately unbalanced: centroids are random database vectors, no Lloyd
+    # iterations. Dense regions keep many nearby centroids while sparse ones get
+    # few, so some lists end up much longer than others.
+    "skewed": {"niter": 0},
+}
+CHUNK_SWEEP = (128, 256, 512, 1024, 2048)
+
+
+def section_balance(ds, args, out: Path) -> None:
+    """Contribution B: naive vs chunked IVF scan on a normal and a skewed index.
+    Throughput and per-call p50/p99 latency by batch size, a chunk-size sweep,
+    and instrumented SM timelines (validated against plain kernel times)."""
+    from engine import ops
+    from engine.ivf import CudaIVF
+    from instrument.timeline import summary, to_frame
+
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq, gt = to_device(ds.xq[:nq]), ds.gt[:nq]
+    batches = [b for b in args.batches if b <= nq]
+    big = max(batches)
+    p, tb = args.balance_nprobe, min(args.timeline_batch, nq)
+    rows, sweep, val, sizes = [], [], [], []
+
+    for cname, kw in CLUSTERINGS.items():
+        base = CudaIVF(nlist=args.nlist, nprobe=p, **kw)
+        base.build(ds.xb)
+        st = base.list_size_stats()
+        print(f"\n  [{cname}] list sizes: mean {st['mean']:.0f}, max {st['max']} "
+              f"({st['max_over_mean']:.1f}x mean), std {st['std']:.0f}, empty {st['empty']}")
+        sizes.append(pd.DataFrame({"clustering": cname, "list": np.arange(args.nlist),
+                                   "size": base.list_sizes}))
+        engines = {"naive": base.with_mode("naive"), "chunked": base.with_mode("chunked", args.chunk)}
+
+        for mode, s in engines.items():
+            for b in batches:
+                r = measure_throughput(s, xq, gt, k, b, args.repeat)
+                lat = measure_latency(s, xq, k, b, n_calls=200 if b <= 16 else 30) if b <= 256 else {}
+                rows.append({"clustering": cname, "mode": mode, "method": s.name,
+                             "chunk": s.chunk if mode == "chunked" else np.nan, "nprobe": p, **r, **lat})
+                extra = f"  p50 {lat['lat_p50_ms']:.3f} ms  p99 {lat['lat_p99_ms']:.3f} ms" if lat else ""
+                print(f"  {cname:<7} {mode:<8} batch={b:>5}  qps={r['qps']:>11,.0f}  "
+                      f"recall@10={r['recall10']:.4f}{extra}", flush=True)
+
+        for c in CHUNK_SWEEP:
+            s = base.with_mode("chunked", c)
+            for b in sorted({16, big}):
+                if b > nq:
+                    continue
+                r = measure_throughput(s, xq, gt, k, b, args.repeat)
+                sweep.append({"clustering": cname, "chunk": c, "batch": b, "nprobe": p, **r})
+                print(f"  {cname:<7} chunk={c:>5} batch={b:>5}  qps={r['qps']:>11,.0f}")
+
+        for mode, s in engines.items():
+            for _ in range(3):
+                s.search(xq[:tb], k, profile=True)
+            plain = s.last_profile["scan_ms"]
+            for _ in range(3):
+                s.search(xq[:tb], k, profile=True, instrument=True)
+            instr = s.last_profile["scan_ms"]
+            df = to_frame(s.last_timeline)
+            df.to_csv(out / f"timeline_{cname}_{mode}.csv", index=False)
+            sm = summary(df, ops.sm_count())
+            val.append({"clustering": cname, "mode": mode, "batch": tb, "nprobe": p,
+                        "scan_ms": plain, "scan_ms_instrumented": instr,
+                        "overhead_pct": 100 * (instr - plain) / plain if plain else np.nan,
+                        "span_ms": sm["span_us"] / 1e3, **sm})
+            print(f"  timeline {cname:<7} {mode:<8} batch={tb}: {sm['blocks']} blocks, span "
+                  f"{sm['span_us'] / 1e3:.2f} ms vs kernel {instr:.2f} ms (plain {plain:.2f} ms), "
+                  f"SM busy {100 * sm['sm_busy_frac']:.0f}%, tail {100 * sm['tail_frac']:.0f}%, "
+                  f"work per block max/mean {sm['nvec_max_over_mean']:.1f}")
+        del base, engines, s
+        free_gpu_memory()
+
+    _write(rows, out / "balance.csv")
+    _write(sweep, out / "chunk_sweep.csv")
+    _write(val, out / "timeline_validation.csv")
+    pd.concat(sizes).to_csv(out / "cluster_sizes_balance.csv", index=False)
+
+    df = pd.DataFrame(rows)
+    print(f"\n  chunked vs naive (nprobe={p}, chunk={args.chunk}):")
+    for cname in CLUSTERINGS:
+        d = df[df["clustering"] == cname].set_index(["mode", "batch"])
+        parts = []
+        for b in batches:
+            sp = d.loc[("chunked", b), "qps"] / d.loc[("naive", b), "qps"]
+            part = f"B={b}: {sp:.2f}x qps"
+            if "lat_p99_ms" in d and not pd.isna(d.loc[("naive", b), "lat_p99_ms"]):
+                part += f", p99 {d.loc[('naive', b), 'lat_p99_ms']:.2f}->{d.loc[('chunked', b), 'lat_p99_ms']:.2f} ms"
+            parts.append(part)
+        print(f"    {cname:<7} " + " | ".join(parts))
+
+
 SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused,
-            "fused_tune": section_fused_tune, "ivf": section_ivf}
+            "fused_tune": section_fused_tune, "ivf": section_ivf, "balance": section_balance}
 
 
 # ---------------------------------------------------------------- main
@@ -418,6 +535,9 @@ def parse_args(argv=None):
     ap.add_argument("--nlist", type=int, default=1024)
     ap.add_argument("--nprobes", default="1,2,4,8,16,32,64")
     ap.add_argument("--no-cpu", action="store_true", help="skip the CPU baselines")
+    ap.add_argument("--chunk", type=int, default=512, help="chunk size for the chunked IVF scan")
+    ap.add_argument("--balance-nprobe", type=int, default=16, help="nprobe for the balance section")
+    ap.add_argument("--timeline-batch", type=int, default=64, help="batch size for the SM timelines")
     args = ap.parse_args(argv)
     args.batches = [int(b) for b in args.batches.split(",")]
     args.nprobes = [int(p) for p in args.nprobes.split(",")]

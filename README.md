@@ -6,7 +6,8 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 - Phase 0 (setup, baselines, RAG vertical slice): done and verified on a Kaggle T4.
 - Phase 1 (CUDA brute force: tiled distance + warp-select top-k): done and verified on Kaggle.
 - Phase 2 (Contribution A, fused distance + top-k): done, measured and tuned on Kaggle.
-- Phase 3 (GPU k-means, IVF build, naive IVF scan): written; next step is running it on Kaggle.
+- Phase 3 (GPU k-means, IVF build, naive IVF scan): done and verified on Kaggle.
+- Phase 4 (Contribution B, load-balanced chunked scan and SM timeline): written; next step is running it on Kaggle.
 
 ## Layout
 
@@ -21,7 +22,9 @@ warprag/
                 fused_topk.cu  fused distance + top-K, q1 / q8 variants (Phase 2)
                 kmeans.cu      k-means update: atomicAdd sums + counts, divide (Phase 3)
                 ivf_build.cu   list counts, single-block prefix sum, scatter into lists (Phase 3)
-                ivf_scan.cu    naive IVF scan: one block per (query, probed list) (Phase 3)
+                ivf_scan.cu    naive IVF scan: one block per (query, probed list) (Phase 3; timing option Phase 4)
+                ivf_scan_chunked.cu  work items (count, scan, fill) + chunked scan (Phase 4)
+  instrument/   timeline.py: SM timeline records -> table, lanes, summary, Gantt chart (Phase 4)
   engine/       cuda_loader.py  loads kernels, template instantiation, smoke test
                 ops.py          Python launchers for every kernel
                 brute.py        CudaBruteForce: two-step exact search (tiled or cuBLAS distances)
@@ -196,6 +199,43 @@ python -m rag.pipeline "What causes the seasons on Earth?" --engine warprag-ivf 
 The naive scan has two weaknesses, measured here and fixed in Phase 4:
 - A block's work is the length of its list, and k-means lists are very uneven.
 - At batch 1 with nprobe 16 there are only 16 blocks for 40 SMs.
+
+## Phase 4 checklist (Contribution B)
+
+| Done when | How to check |
+|---|---|
+| Chunked scan gives the same results as the naive one | `pytest tests/test_chunked.py` |
+| Throughput and p99 latency for both scans | `fig_balance_qps.png`, `fig_balance_p99.png` (`balance.csv`) |
+| SM timeline for both scans | `fig_timeline_kmeans.png`, `fig_timeline_skewed.png` (`timeline_*.csv`) |
+| Timeline validated | `timeline_validation.csv`: the timeline's span should be close to the measured kernel time, and the instrumentation overhead is reported |
+| Chunk-size sweep and skewed clustering | `fig_chunk_sweep.png`, `fig_cluster_sizes.png` |
+| When chunking helps and when it doesn't | written up from the numbers above |
+
+```bash
+python -m pytest tests/test_chunked.py tests/test_timeline_cpu.py -q -p no:warnings
+```
+
+```bash
+python -m bench.run_bench --dataset sift1m --sections balance --repeat 3 && python -m bench.plots --dataset sift1m
+```
+
+**The chunked scan.** Every probed list is cut into work items of `chunk` vectors (default 512), with one block per item. Each block then has at most `chunk` vectors to scan, however uneven the lists are. A single query probing 16 lists also produces many blocks instead of 16.
+
+The work list is built on the GPU in three steps:
+1. `count_chunks` counts the chunks in each (query, probe) pair.
+2. The Phase 3 prefix-sum kernel gives each pair's item offset.
+3. `fill_work_items` writes the items.
+
+A query's items are contiguous, so `merge_partials` reduces them with an offsets array. The costs are more partial lists to merge, and one host read of the total item count. That host read is why the chunked mode can't be captured in a CUDA Graph as-is.
+
+**The SM timeline.** With `search(..., instrument=True)`, thread 0 of every scan block records `[SM id, start ns, end ns, vectors scanned]` using `%smid` and `%globaltimer` (`kernels/common.cuh`). `instrument/timeline.py`:
+- puts overlapping blocks on the same SM into separate lanes, since an SM runs several blocks at once
+- computes the span, how busy the SMs were, the straggler tail (time after 90% of blocks finished) and the work per block
+- draws one Gantt row per SM
+
+It shows scheduling and work distribution. It does not show occupancy or memory throughput.
+
+**The skewed index.** Its centroids are random database vectors with no k-means iterations, so dense regions get many lists and some lists grow much longer than others. This makes the imbalance easy to see, next to the normal index where it is mild.
 
 ## Benchmark protocol
 

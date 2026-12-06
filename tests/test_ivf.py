@@ -116,7 +116,7 @@ def test_batch_sizes_and_k(small_ivf, batch):
 def test_profile_breakdown(small_ivf):
     ds, ivf = small_ivf
     ivf.search(ds.xq, 10, nprobe=8, profile=True)
-    assert set(ivf.last_profile) == {"coarse_ms", "scan_ms", "merge_ms"}
+    assert {"coarse_ms", "scan_ms", "merge_ms", "blocks"} <= set(ivf.last_profile)
     assert all(v >= 0 for v in ivf.last_profile.values())
 
 

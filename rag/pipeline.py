@@ -32,6 +32,11 @@ def _warprag_ivf():
     return CudaIVF(nlist=256, nprobe=16)  # ~390 passages per list for the 100k-passage corpus
 
 
+def _warprag_ivf_chunked():
+    from engine.ivf import CudaIVF
+    return CudaIVF(nlist=256, nprobe=16, mode="chunked", chunk=128)
+
+
 def _warprag_fused():
     from engine.fused import CudaFusedBruteForce
     return CudaFusedBruteForce()
@@ -56,6 +61,7 @@ def _faiss_flat():
 ENGINE_FACTORIES = {
     "warprag-fused": _warprag_fused,
     "warprag-ivf": _warprag_ivf,
+    "warprag-ivf-chunked": _warprag_ivf_chunked,
     "warprag-twostep": _warprag_twostep,
     "torch-flat-gpu": _torch_bf,
     "faiss-flat-gpu": _faiss_flat,

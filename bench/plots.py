@@ -137,15 +137,23 @@ def fig_fused_speedup(res: Path):
 
 def fig_cluster_sizes(res: Path):
     """IVF list sizes, largest first: the load imbalance that Phase 4 targets."""
-    p = res / "cluster_sizes.csv"
-    if not p.is_file():
+    frames = []
+    if (res / "cluster_sizes.csv").is_file():
+        frames.append(pd.read_csv(res / "cluster_sizes.csv"))
+    if (res / "cluster_sizes_balance.csv").is_file():  # Phase 4's deliberately skewed index
+        b = pd.read_csv(res / "cluster_sizes_balance.csv")
+        b = b[b["clustering"] == "skewed"].assign(method="warprag-ivf skewed (no k-means iterations)")
+        frames.append(b[["method", "list", "size"]])
+    if not frames:
         return None
-    df = pd.read_csv(p)
+    df = pd.concat(frames, ignore_index=True)
     fig, ax = new_figure()
     colors = {"warprag-ivf": "warprag-ivf-naive", "faiss-ivf": "faiss-ivf-gpu"}
     for method, g in df.groupby("method", sort=False):
         s = g["size"].sort_values(ascending=False).to_numpy()
-        style = method_style(colors.get(method, method)) | {"marker": None}
+        style = method_style(colors.get(method, "warprag-ivf-naive")) | {"marker": None}
+        if "skewed" in method:
+            style["linestyle"] = "--"
         ax.plot(range(1, len(s) + 1), s, label=f"{method} (max {s.max():,} = {s.max() / s.mean():.1f}x mean)",
                 **style)
     mean = df.groupby("method")["size"].mean().iloc[0]
@@ -157,12 +165,115 @@ def fig_cluster_sizes(res: Path):
                   "list rank (log)", "vectors in list")
 
 
+# ---------------------------------------------------------------- Phase 4: load balancing
+MODE_METHOD = {"naive": "warprag-ivf-naive", "chunked": "warprag-ivf-chunked"}
+
+
+def _balance_style(mode: str, clustering: str) -> dict:
+    return method_style(MODE_METHOD[mode]) | {"linestyle": "-" if clustering == "kmeans" else "--",
+                                              "marker": "o" if mode == "naive" else "D"}
+
+
+def fig_balance_qps(res: Path):
+    p = res / "balance.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p)
+    fig, ax = new_figure()
+    for (cl, mode), g in df.groupby(["clustering", "mode"], sort=False):
+        g = g.sort_values("batch")
+        ax.plot(g["batch"], g["qps"], label=f"{mode} scan, {cl} index", **_balance_style(mode, cl))
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    b = sorted(df["batch"].unique())
+    ax.set_xticks(b, [str(int(x)) for x in b])
+    npr = int(df["nprobe"].iloc[0])
+    return finish(fig, ax, f"IVF throughput: naive vs chunked scan (nprobe {npr})",
+                  "batch size (queries per call)", "queries per second (log)")
+
+
+def fig_balance_p99(res: Path):
+    p = res / "balance.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p)
+    if "lat_p99_ms" not in df:
+        return None
+    df = df[df["lat_p99_ms"].notna()]
+    fig, ax = new_figure()
+    groups = [(cl, b) for cl in df["clustering"].unique() for b in sorted(df["batch"].unique())]
+    # dots, not bars: the values span ~2 orders of magnitude and need a log axis, where
+    # bar lengths would misleadingly suggest a zero baseline
+    for i, mode in enumerate(("naive", "chunked")):
+        vals = []
+        for cl, b in groups:
+            m = df[(df["clustering"] == cl) & (df["batch"] == b) & (df["mode"] == mode)]["lat_p99_ms"]
+            vals.append(float(m.iloc[0]) if len(m) else float("nan"))
+        xs = [j + (i - 0.5) * 0.25 for j in range(len(groups))]
+        ax.plot(xs, vals, linestyle="none", label=f"{mode} scan",
+                **{k: v for k, v in _balance_style(mode, "kmeans").items() if k != "linestyle"})
+    ax.set_xticks(range(len(groups)), [f"{cl}\nbatch {int(b)}" for cl, b in groups], fontsize=8)
+    ax.set_yscale("log")
+    return finish(fig, ax, "Tail latency per search call (p99, lower is better)", "", "p99 latency per call (ms, log)")
+
+
+def _fig_timeline(res: Path, clustering: str):
+    import matplotlib.pyplot as plt
+
+    from bench.plot_style import style_axes
+    from instrument.timeline import plot_gantt, summary
+
+    files = {m: res / f"timeline_{clustering}_{m}.csv" for m in ("naive", "chunked")}
+    if not all(f.is_file() for f in files.values()):
+        return None
+    dfs = {m: pd.read_csv(f) for m, f in files.items()}
+    span = max(d["end_us"].max() for d in dfs.values())
+    fig, axes = plt.subplots(2, 1, figsize=(8, 6.5), dpi=150, sharex=True)
+    for ax, (mode, d) in zip(axes, dfs.items()):
+        style_axes(ax)
+        s = summary(d)
+        plot_gantt(ax, d, method_style(MODE_METHOD[mode])["color"],
+                   f"{mode} scan: {s['blocks']} blocks, done at {s['span_us'] / 1e3:.2f} ms, "
+                   f"SMs busy {100 * s['sm_busy_frac']:.0f}%, max block work {s['nvec_max_over_mean']:.1f}x mean")
+        ax.set_ylabel("SM id", fontsize=9)
+        ax.set_xlim(0, span * 1.02)
+    axes[-1].set_xlabel("time since the first block started (µs)", fontsize=10)
+    fig.suptitle(f"SM timeline of the IVF scan kernel, {clustering} index (one bar = one block)",
+                 fontsize=11, x=0.01, ha="left")
+    fig.tight_layout()
+    return fig
+
+
+def fig_chunk_sweep(res: Path):
+    p = res / "chunk_sweep.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p)
+    fig, ax = new_figure()
+    for (cl, b), g in df.groupby(["clustering", "batch"], sort=False):
+        g = g.sort_values("chunk")
+        style = method_style("warprag-ivf-chunked") | {"linestyle": "-" if cl == "kmeans" else "--",
+                                                       "marker": "o" if b == df["batch"].min() else "D"}
+        ax.plot(g["chunk"], g["qps"], label=f"{cl} index, batch {int(b)}", **style)
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    c = sorted(df["chunk"].unique())
+    ax.set_xticks(c, [str(int(x)) for x in c])
+    return finish(fig, ax, "Chunked scan: throughput vs chunk size", "chunk size (vectors per block)",
+                  "queries per second (log)")
+
+
 FIGURES = {
     "fig_qps_vs_batch.png": fig_qps_vs_batch,
     "fig_recall_qps.png": fig_recall_qps,
     "fig_roofline.png": fig_roofline,
     "fig_fused_speedup.png": fig_fused_speedup,
     "fig_cluster_sizes.png": fig_cluster_sizes,
+    "fig_balance_qps.png": fig_balance_qps,
+    "fig_balance_p99.png": fig_balance_p99,
+    "fig_timeline_kmeans.png": lambda res: _fig_timeline(res, "kmeans"),
+    "fig_timeline_skewed.png": lambda res: _fig_timeline(res, "skewed"),
+    "fig_chunk_sweep.png": fig_chunk_sweep,
 }
 
 
