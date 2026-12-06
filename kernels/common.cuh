@@ -6,6 +6,8 @@
 //
 // Phase 0: constants, warp sum, SM id / timer.
 // Phase 1: warp-select top-k (LaneQueue + warp_merge_write).
+// Phase 2: block-level merge (block_merge_write) and the warp-private tile
+//          scanner (warp_scan_rows), reused by the Phase 3-4 IVF list scans.
 #pragma once
 
 #define WR_WARP 32
@@ -98,5 +100,87 @@ __device__ __forceinline__ void warp_merge_write(LaneQueue<K>& q, float* out_d, 
         const int bi = __shfl_sync(WR_FULL_MASK, q.i[0], bl);
         if (lane == 0) { out_d[r] = bd; out_i[r] = bi; }
         if (lane == bl) q.pop();
+    }
+}
+
+// ============================================================================
+// Block-level merge (Phase 2). Every warp of the block merges its lanes into
+// K candidates in shared memory (s_d/s_i hold NWARPS*K entries); after one
+// __syncthreads, warp 0 merges those NWARPS*K candidates into the block's K
+// best and writes them to out_d/out_i. All threads of the block must call it.
+// ============================================================================
+template <int K, int NWARPS>
+__device__ __forceinline__ void block_merge_write(LaneQueue<K>& q, float* s_d, int* s_i,
+                                                  float* out_d, int* out_i) {
+    const int warp = wr_warp_id(), lane = wr_lane_id();
+    warp_merge_write<K>(q, s_d + warp * K, s_i + warp * K);
+    __syncthreads();
+    if (warp == 0) {
+        LaneQueue<K> m;
+        m.init();
+        for (int j = lane; j < NWARPS * K; j += WR_WARP) m.insert(s_d[j], s_i[j]);
+        warp_merge_write<K>(m, out_d, out_i);
+    }
+}
+
+// ============================================================================
+// Warp-private tile scanner (Phase 2, reused by the IVF scans in Phases 3-4).
+//
+// One query (in shared memory) against rows [begin, end) of X. Warp `warp` of
+// `nwarps` takes the 32-row tiles starting at begin + warp*32, then every
+// nwarps*32 rows, so the warps of a block sweep the range side by side.
+//
+// For each tile, dimension chunk by chunk (32 floats at a time), the warp
+// copies 32 rows x 32 floats into its own shared tile: one row per step, so
+// every load instruction is one coalesced 128-byte transaction. Lane j then
+// owns row j and accumulates its dot product with the query (the query value
+// at a given step is the same for all lanes: a shared-memory broadcast).
+// The tile stride is 33 floats: stores (lanes along a row) and reads (lanes
+// down a column, stride 33 = 1 mod 32) both hit 32 different banks.
+// Only __syncwarp is needed, because no other warp touches this tile.
+//
+// Distances are ||x||^2 - 2 q.x ; ids come from `ids` (IVF lists keep the
+// original id of each reordered vector) or are the row index if ids == nullptr.
+// ============================================================================
+#define WR_SDC 32                                  // dims per staged chunk
+#define WR_STILE (WR_WARP * (WR_SDC + 1))          // floats per warp-private tile
+
+template <int K>
+__device__ __forceinline__ void warp_scan_rows(const float* __restrict__ sq,
+                                               const float* __restrict__ X,
+                                               const float* __restrict__ xnorm,
+                                               const int* __restrict__ ids,
+                                               long long begin, long long end, int dim,
+                                               int warp, int nwarps, float* tile,
+                                               LaneQueue<K>& q) {
+    const int lane = wr_lane_id();
+    for (long long t0 = begin + (long long)warp * WR_WARP; t0 < end;
+         t0 += (long long)nwarps * WR_WARP) {
+        const int nv = (int)min((long long)WR_WARP, end - t0);
+        float acc = 0.f;
+        for (int d0 = 0; d0 < dim; d0 += WR_SDC) {
+            const int dc = min(WR_SDC, dim - d0);
+            __syncwarp();  // previous chunk fully read before it is overwritten
+            if (lane < dc) {
+                const float* src = X + t0 * dim + d0 + lane;
+#pragma unroll 8
+                for (int r = 0; r < nv; ++r) tile[r * (WR_SDC + 1) + lane] = src[(long long)r * dim];
+            }
+            __syncwarp();
+            if (lane < nv) {
+                const float* xr = tile + lane * (WR_SDC + 1);
+                const float* qr = sq + d0;
+                if (dc == WR_SDC) {
+#pragma unroll
+                    for (int kk = 0; kk < WR_SDC; ++kk) acc = fmaf(qr[kk], xr[kk], acc);
+                } else {
+                    for (int kk = 0; kk < dc; ++kk) acc = fmaf(qr[kk], xr[kk], acc);
+                }
+            }
+        }
+        if (lane < nv) {
+            const long long p = t0 + lane;
+            q.insert(xnorm[p] - 2.f * acc, ids ? ids[p] : (int)p);
+        }
     }
 }

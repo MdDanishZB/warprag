@@ -4,7 +4,8 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 
 **Status:**
 - Phase 0 (setup, baselines, RAG vertical slice): done and verified on a Kaggle T4.
-- Phase 1 (CUDA brute force: tiled distance + warp-select top-k): written; next step is running it on Kaggle.
+- Phase 1 (CUDA brute force: tiled distance + warp-select top-k): done and verified on Kaggle.
+- Phase 2 (Contribution A, fused distance + top-k): written; next step is running it on Kaggle.
 
 ## Layout
 
@@ -16,9 +17,11 @@ warprag/
                 distance.cu  row norms + shared-memory tiled distance kernel (Phase 1)
                 topk.cu      warp-select top-K, one warp per (row, split) (Phase 1)
                 merge.cu     merge partial top-K lists per query (Phase 1, reused later)
+                fused_topk.cu  fused distance + top-K, q1 / q8 variants (Phase 2)
   engine/       cuda_loader.py  loads kernels, template instantiation, smoke test
                 ops.py          Python launchers for every kernel
                 brute.py        CudaBruteForce: two-step exact search (tiled or cuBLAS distances)
+                fused.py        CudaFusedBruteForce + fused_search (Phase 2)
   baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
   bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style
   rag/          build_corpus, embed, generate, pipeline
@@ -103,6 +106,38 @@ python -m bench.run_bench --dataset sift1m --sections brute --quick && python -m
 **How the two-step engine works.** Step 1, the distance kernel, writes `‖x‖² − 2q·x` for one chunk of the database. Step 2, the top-k kernel, reads that chunk back and keeps the best K per query. The chunk size comes from `mem_budget_gb` (default 1 GB), so 4,096 queries × 1M vectors never needs a 16 GB buffer.
 
 When there are few queries, each row is also split across many warps, so a single query still keeps all 40 SMs busy. Each chunk or split produces a partial top-K list, and `merge.cu` reduces those lists per query. The `‖q‖²` term is added back at the end, so the returned distances are true squared L2.
+
+## Phase 2 checklist (Contribution A)
+
+| Done when | How to check |
+|---|---|
+| Fused kernel recall@10 ≥ 0.999 | `pytest tests/test_fused.py`; `run_bench --sections fused` prints `[PASS] warprag-fused ...` |
+| Speedup vs batch size chart | `results/<ds>/fig_fused_speedup.png` (fused vs both two-step variants, same run) |
+| Roofline chart | `results/<ds>/fig_roofline.png`, numbers in `roofline.csv` |
+| Crossover reported | the speedup chart crosses 1 where two-step / GEMM-style reuse starts to win, if it does |
+
+```bash
+python -m pytest tests/test_fused.py -q -p no:warnings
+```
+
+```bash
+python -m bench.run_bench --dataset sift1m --sections fused --batches 1,4,16,64,256,1024,4096 --repeat 3 && python -m bench.plots --dataset sift1m
+```
+
+**The kernel.** `fused_topk.cu` computes distances one tile at a time and pushes each distance straight into the register top-K queues. The (batch × database) distance matrix is never written. There are two variants, and the engine chooses by batch size:
+
+- **`q1`** (fewer than 8 queries): one query per block. The 8 warps each scan their own 32-vector tiles (`warp_scan_rows` in `common.cuh`), then the block merges their results.
+- **`q8`** (8 or more queries): 8 queries per block. Each database tile is staged once in shared memory and reused by all 8 warps (queries).
+
+**The model** (`bench/roofline.py`). Per call with B queries:
+
+| | Formula | Notes |
+|---|---|---|
+| FLOPs | 2·B·N·d | |
+| Fused traffic | ≈ database + norms + queries + results | arithmetic intensity ≈ B/2 FLOP/byte |
+| Two-step traffic | fused traffic + 2·4·B·N bytes | writing then re-reading the distance matrix; intensity capped near d/4 = 32 for SIFT |
+
+The T4's ridge point is ≈ 25 FLOP/byte. This is a compulsory-traffic model, not a hardware-counter measurement; Kaggle doesn't expose counters.
 
 ## Benchmark protocol
 

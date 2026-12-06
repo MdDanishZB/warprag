@@ -119,12 +119,58 @@ def merge_uniform(pd: cp.ndarray, pi: cp.ndarray, K: int):
     return merge_partials(pd, pi, offsets, K)
 
 
+# ---------------------------------------------------------------- fused distance + top-k (Phase 2)
+FUSED_Q8 = 8       # queries per block in fused_topk_q8 (= warps per block)
+MAX_FUSED_DIM = 1024
+
+
+def choose_nseg(query_blocks: int, nx: int, min_seg: int = 4096, blocks_per_sm: int = 8) -> int:
+    """Database segments so that query_blocks * segments fills every SM several times over,
+    without making segments shorter than `min_seg` vectors."""
+    target = sm_count() * blocks_per_sm
+    if query_blocks >= target:
+        return 1
+    return max(1, min(math.ceil(target / query_blocks), math.ceil(nx / min_seg)))
+
+
+def fused_topk(Q: cp.ndarray, X: cp.ndarray, xnorm: cp.ndarray, K: int, *,
+               variant: str | None = None, nseg: int | None = None, small_batch: int = FUSED_Q8):
+    """Fused distance + top-K. Returns (D, I), each (nq, K); D excludes the ||q||^2 term.
+
+    variant "q1" (one query per block) or "q8" (8 queries per block); default:
+    q1 when nq < small_batch, else q8.
+    """
+    nq, dim = Q.shape
+    nx = X.shape[0]
+    if dim > MAX_FUSED_DIM:
+        raise ValueError(f"fused kernel supports dim <= {MAX_FUSED_DIM}")
+    variant = variant or ("q1" if nq < small_batch else "q8")
+    qblocks = nq if variant == "q1" else math.ceil(nq / FUSED_Q8)
+    nseg = nseg or choose_nseg(qblocks, nx)
+    seg_len = math.ceil(nx / nseg)
+    nseg = math.ceil(nx / seg_len)
+    if nseg > 65535:
+        raise ValueError("too many segments")
+    pd = cp.empty((nq, nseg, K), dtype=cp.float32)
+    pi = cp.empty((nq, nseg, K), dtype=cp.int32)
+    smem = 4 * dim * (1 if variant == "q1" else FUSED_Q8)
+    get_kernel("fused_topk.cu", f"fused_topk_{variant}<{K}>")(
+        (qblocks, nseg), (THREADS,),
+        (Q, X, xnorm, _i32(nq), _i32(nx), _i32(dim), _i32(seg_len), _i32(nseg), pd, pi),
+        shared_mem=smem)
+    if nseg == 1:
+        return pd[:, 0, :], pi[:, 0, :]
+    return merge_uniform(pd, pi, K)
+
+
 # ---------------------------------------------------------------- diagnostics
 def topk_resources() -> list[dict]:
     """Registers / local memory per compiled K. local_size_bytes > 0 means the queue spilled."""
     rows = []
     for K in KS:
-        for fname, name in (("topk.cu", f"topk_rows<{K}>"), ("merge.cu", f"merge_partials<{K}>")):
+        for fname, name in (("topk.cu", f"topk_rows<{K}>"), ("merge.cu", f"merge_partials<{K}>"),
+                            ("fused_topk.cu", f"fused_topk_q1<{K}>"),
+                            ("fused_topk.cu", f"fused_topk_q8<{K}>")):
             rows.append({"kernel": name, "K": K, **kernel_resources(get_kernel(fname, name))})
     for fname, name in (("distance.cu", "l2_dist_tiled"), ("distance.cu", "row_norms")):
         rows.append({"kernel": name, "K": None, **kernel_resources(get_kernel(fname, name))})

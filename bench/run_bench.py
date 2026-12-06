@@ -205,7 +205,56 @@ def section_brute(ds, args, out: Path) -> None:
               f"(target >= 0.999)")
 
 
-SECTIONS = {"baselines": section_baselines, "brute": section_brute}
+# ---------------------------------------------------------------- section: fused (Phase 2)
+def section_fused(ds, args, out: Path) -> None:
+    """Contribution A: fused distance + top-K vs both two-step variants, same run, same batches."""
+    from bench.roofline import T4_RIDGE, roofline_rows
+    from engine import ops
+    from engine.brute import CudaBruteForce
+    from engine.fused import CudaFusedBruteForce
+
+    pd.DataFrame(ops.topk_resources()).to_csv(out / "kernel_resources.csv", index=False)
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq, gt = to_device(ds.xq[:nq]), ds.gt[:nq]
+    batches = [b for b in args.batches if b <= nq]
+    N, d = ds.xb.shape
+    rows, builds = [], []
+    makers = [lambda: CudaFusedBruteForce(), lambda: CudaBruteForce("tiled"),
+              lambda: CudaBruteForce("cublas")]
+    for make in makers:
+        s = make()
+        builds.append(build_timed(s, ds.xb))
+        for b in batches:
+            r = _row(s, {"nprobe": np.nan, "n_db": N, "dim": d},
+                     measure_throughput(s, xq, gt, k, b, args.repeat))
+            rows.append(r)
+            _print(r)
+        del s
+        free_gpu_memory()
+    _write(rows, out / "fused_batch.csv")
+    _write(builds, out / "build_fused.csv")
+
+    roof = roofline_rows(pd.DataFrame(rows), N, d, k)
+    _write(roof.to_dict("records"), out / "roofline.csv")
+
+    df = pd.DataFrame(rows).pivot_table(index="batch", columns="method", values="qps")
+    print("\n  speedup of warprag-fused over:")
+    for other in ("warprag-twostep", "warprag-twostep-cublas"):
+        if other in df and "warprag-fused" in df:
+            sp = (df["warprag-fused"] / df[other]).round(2)
+            print(f"    {other:<24}" + "  ".join(f"B={b}: {v}x" for b, v in sp.items()))
+    fused_roof = roof[roof["method"] == "warprag-fused"]
+    for _, r in fused_roof.iterrows():
+        side = "memory-bound side" if r["ai"] < T4_RIDGE else "compute-bound side"
+        print(f"  fused B={int(r['batch']):>5}: AI {r['ai']:7.1f} FLOP/B ({side}), "
+              f"{r['gflops']:7.0f} GFLOP/s = {100 * r['gflops'] / r['roof_gflops']:5.1f}% of its roof")
+    worst = min((r["recall10"] for r in rows if r["method"] == "warprag-fused"), default=None)
+    if worst is not None:
+        print(f"  [{'PASS' if worst >= 0.999 else 'CHECK'}] warprag-fused recall@10 = {worst:.4f} "
+              f"(target >= 0.999)")
+
+
+SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused}
 
 
 # ---------------------------------------------------------------- main

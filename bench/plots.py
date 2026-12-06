@@ -26,13 +26,19 @@ import pandas as pd  # noqa: E402
 from bench import paths  # noqa: E402
 from bench.plot_style import INK_MUTED, finish, method_style, new_figure  # noqa: E402
 
-FLAT_CSVS = ("baselines.csv", "brute_batch.csv")
+FLAT_CSVS = ("baselines.csv", "brute_batch.csv", "fused_batch.csv")
 IVF_CSVS = ("baselines.csv", "ivf_sweep.csv")
 
 
 def _read(res: Path, names) -> pd.DataFrame | None:
+    """Concatenate CSVs; if a (method, batch, nprobe) point appears twice, the later file wins
+    (e.g. fused_batch.csv re-measures the two-step engines in the same run as the fused one)."""
     frames = [pd.read_csv(res / n) for n in names if (res / n).is_file()]
-    return pd.concat(frames, ignore_index=True) if frames else None
+    if not frames:
+        return None
+    df = pd.concat(frames, ignore_index=True)
+    key = [c for c in ("method", "batch", "nprobe") if c in df]
+    return df.drop_duplicates(subset=key, keep="last").reset_index(drop=True)
 
 
 def fig_qps_vs_batch(res: Path):
@@ -79,9 +85,61 @@ def fig_recall_qps(res: Path):
                   "recall@10", "queries per second (log)")
 
 
+def fig_roofline(res: Path):
+    """T4 roofline with each exact-search kernel plotted once per batch size (Phase 2)."""
+    from bench.roofline import T4_PEAK_GBS, T4_PEAK_GFLOPS, T4_RIDGE
+
+    p = res / "roofline.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p)
+    if df.empty:
+        return None
+    fig, ax = new_figure()
+    lo, hi = min(0.1, df["ai"].min() / 2), max(4 * T4_RIDGE, df["ai"].max() * 2)
+    xs = [lo, T4_RIDGE, hi]
+    ax.plot(xs, [min(T4_PEAK_GFLOPS, T4_PEAK_GBS * x) for x in xs], color=INK_MUTED, linewidth=1.5,
+            label=f"T4 roof ({T4_PEAK_GBS:.0f} GB/s, {T4_PEAK_GFLOPS / 1000:.1f} TFLOP/s FP32)")
+    for method, g in df.groupby("method", sort=False):
+        g = g.sort_values("batch")
+        ax.plot(g["ai"], g["gflops"], label=method, **method_style(method))
+        if method == "warprag-fused":  # label one line only, so labels don't pile up at B=1
+            for _, r in g.iloc[[0, -1]].iterrows():
+                ax.annotate(f"B={int(r['batch'])}", (r["ai"], r["gflops"]), textcoords="offset points",
+                            xytext=(6, -12), fontsize=7, color=INK_MUTED)
+    ax.axvline(T4_RIDGE, color=INK_MUTED, linewidth=0.8, linestyle=":")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    return finish(fig, ax, "Roofline: fused vs two-step exact search (compulsory-traffic model)",
+                  "arithmetic intensity (FLOP per byte of modelled DRAM traffic, log)",
+                  "achieved GFLOP/s (log)")
+
+
+def fig_fused_speedup(res: Path):
+    """Speedup of the fused kernel over each two-step variant, per batch size (Phase 2)."""
+    p = res / "fused_batch.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p).pivot_table(index="batch", columns="method", values="qps")
+    if "warprag-fused" not in df:
+        return None
+    fig, ax = new_figure()
+    for other in ("warprag-twostep", "warprag-twostep-cublas"):
+        if other in df:
+            sp = df["warprag-fused"] / df[other]
+            ax.plot(sp.index, sp.values, label=f"fused vs {other}", **method_style(other))
+    ax.axhline(1.0, color=INK_MUTED, linewidth=1, linestyle=":")
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(list(df.index), [str(int(b)) for b in df.index])
+    return finish(fig, ax, "Fused distance + top-k: speedup over two-step (above 1 = fused wins)",
+                  "batch size (queries per call)", "speedup (x)")
+
+
 FIGURES = {
     "fig_qps_vs_batch.png": fig_qps_vs_batch,
     "fig_recall_qps.png": fig_recall_qps,
+    "fig_roofline.png": fig_roofline,
+    "fig_fused_speedup.png": fig_fused_speedup,
 }
 
 
