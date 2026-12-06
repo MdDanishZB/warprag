@@ -254,7 +254,63 @@ def section_fused(ds, args, out: Path) -> None:
               f"(target >= 0.999)")
 
 
-SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused}
+# ---------------------------------------------------------------- section: fused_tune (Phase 2 tuning)
+def section_fused_tune(ds, args, out: Path) -> None:
+    """Two decomposition choices of the fused kernel, measured instead of guessed:
+      1. q1 (one query per block) vs q8 (8 queries per block) at small batches
+      2. minimum segment length on a small, RAG-sized database at batch 1
+    """
+    import cupy as cp
+
+    from bench.timer import time_gpu
+    from engine import ops
+    from engine.fused import CudaFusedBruteForce
+
+    k, nq = args.k, min(args.max_queries, 1024, ds.xq.shape[0])
+    xq, gt = to_device(ds.xq[:nq]), ds.gt[:nq]
+    rows = []
+    for variant in ("q1", "q8"):
+        s = CudaFusedBruteForce(variant=variant)
+        s.build(ds.xb)
+        for b in (1, 2, 3, 4, 6, 8):
+            r = _row(s, {"nprobe": np.nan}, measure_throughput(s, xq, gt, k, b, args.repeat))
+            rows.append(r)
+            _print(r)
+        del s
+        free_gpu_memory()
+    _write(rows, out / "fused_variants.csv")
+    qps = pd.DataFrame(rows).pivot_table(index="batch", columns="method", values="qps")
+    q1, q8 = qps["warprag-fused-q1"], qps["warprag-fused-q8"]
+    print("\n  batch   q1 qps    q8 qps   faster")
+    for b in qps.index:
+        print(f"  {b:>5} {q1[b]:>8.0f} {q8[b]:>9.0f}   {'q8' if q8[b] >= q1[b] else 'q1'}")
+    switch = next((int(b) for b in qps.index if q8[b] >= q1[b]), None)
+    print(f"  -> q8 is faster from batch {switch}; engine currently switches at "
+          f"FUSED_SMALL_BATCH = {ops.FUSED_SMALL_BATCH}"
+          f"  [{'OK' if switch == ops.FUSED_SMALL_BATCH else 'UPDATE ops.FUSED_SMALL_BATCH'}]")
+
+    # 2) segment length on a RAG-sized database (100k x 384, like the Wikipedia corpus), batch 1
+    cp.random.seed(0)
+    X = cp.random.standard_normal((100_000, 384), dtype=cp.float32)
+    Q = cp.random.standard_normal((1, 384), dtype=cp.float32)
+    xn = ops.row_norms(X)
+    seg_rows = []
+    for min_seg in (4096, 2048, 1024, 512, 256):
+        nseg = ops.choose_nseg(1, X.shape[0], min_seg)
+        st = time_gpu(lambda: ops.fused_topk(Q, X, xn, 10, variant="q1", nseg=nseg),
+                      warmup=5, repeat=50)
+        seg_rows.append({"n_db": X.shape[0], "dim": 384, "min_seg": min_seg, "nseg": nseg,
+                         "p50_ms": st.p50_ms, "p99_ms": st.p99_ms,
+                         "gbs": X.nbytes / (st.p50_ms / 1e3) / 1e9})
+        print(f"  100k x 384, batch 1: min_seg={min_seg:>5} -> {nseg:>4} segments  "
+              f"p50 {st.p50_ms:.3f} ms  ({seg_rows[-1]['gbs']:.0f} GB/s)")
+    _write(seg_rows, out / "fused_small_db.csv")
+    best = min(seg_rows, key=lambda r: r["p50_ms"])
+    print(f"  -> fastest min_seg = {best['min_seg']}; engine uses MIN_SEG = {ops.MIN_SEG}")
+
+
+SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused,
+            "fused_tune": section_fused_tune}
 
 
 # ---------------------------------------------------------------- main

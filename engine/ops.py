@@ -122,9 +122,16 @@ def merge_uniform(pd: cp.ndarray, pi: cp.ndarray, K: int):
 # ---------------------------------------------------------------- fused distance + top-k (Phase 2)
 FUSED_Q8 = 8       # queries per block in fused_topk_q8 (= warps per block)
 MAX_FUSED_DIM = 1024
+# Batches below this use fused_topk_q1 (one query per block, all 8 warps busy).
+# From 2 queries up, q8 wins in principle: q1 reads the database once *per query*,
+# q8 once per 8 queries. Checked on the T4 by `run_bench --sections fused_tune`.
+FUSED_SMALL_BATCH = 2
+# Shortest database segment per block. 4096 left a 100k-vector database with only
+# 25 blocks for 40 SMs at batch 1; 1024 gives it ~100+ (still >= 32 tiles per block).
+MIN_SEG = 1024
 
 
-def choose_nseg(query_blocks: int, nx: int, min_seg: int = 4096, blocks_per_sm: int = 8) -> int:
+def choose_nseg(query_blocks: int, nx: int, min_seg: int = MIN_SEG, blocks_per_sm: int = 8) -> int:
     """Database segments so that query_blocks * segments fills every SM several times over,
     without making segments shorter than `min_seg` vectors."""
     target = sm_count() * blocks_per_sm
@@ -134,7 +141,8 @@ def choose_nseg(query_blocks: int, nx: int, min_seg: int = 4096, blocks_per_sm: 
 
 
 def fused_topk(Q: cp.ndarray, X: cp.ndarray, xnorm: cp.ndarray, K: int, *,
-               variant: str | None = None, nseg: int | None = None, small_batch: int = FUSED_Q8):
+               variant: str | None = None, nseg: int | None = None,
+               small_batch: int = FUSED_SMALL_BATCH, min_seg: int = MIN_SEG):
     """Fused distance + top-K. Returns (D, I), each (nq, K); D excludes the ||q||^2 term.
 
     variant "q1" (one query per block) or "q8" (8 queries per block); default:
@@ -146,7 +154,7 @@ def fused_topk(Q: cp.ndarray, X: cp.ndarray, xnorm: cp.ndarray, K: int, *,
         raise ValueError(f"fused kernel supports dim <= {MAX_FUSED_DIM}")
     variant = variant or ("q1" if nq < small_batch else "q8")
     qblocks = nq if variant == "q1" else math.ceil(nq / FUSED_Q8)
-    nseg = nseg or choose_nseg(qblocks, nx)
+    nseg = nseg or choose_nseg(qblocks, nx, min_seg)
     seg_len = math.ceil(nx / nseg)
     nseg = math.ceil(nx / seg_len)
     if nseg > 65535:

@@ -25,7 +25,7 @@ class CudaFusedBruteForce:
     device = "cuda"
     includes_transfer = False
 
-    def __init__(self, variant: str | None = None, small_batch: int = ops.FUSED_Q8):
+    def __init__(self, variant: str | None = None, small_batch: int = ops.FUSED_SMALL_BATCH):
         self.variant = variant          # None = pick q1 / q8 by batch size
         self.small_batch = small_batch
         if variant:

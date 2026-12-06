@@ -129,6 +129,11 @@ python -m bench.run_bench --dataset sift1m --sections fused --batches 1,4,16,64,
 - **`q1`** (fewer than 8 queries): one query per block. The 8 warps each scan their own 32-vector tiles (`warp_scan_rows` in `common.cuh`), then the block merges their results.
 - **`q8`** (8 or more queries): 8 queries per block. Each database tile is staged once in shared memory and reused by all 8 warps (queries).
 
+**Tuning** (`run_bench --sections fused_tune`). Two settings in `engine/ops.py` were chosen by measurement on the T4:
+
+- **`FUSED_SMALL_BATCH = 2`:** only single queries use `q1`. `q1` reads the database once *per query*, while `q8` reads it once per 8 queries, so `q8` should win from 2 queries up. In the first Phase 2 run, batch 4 on `q1` reached only 0.6× of cuBLAS. The section writes `fused_variants.csv` and prints `OK` if the switch point matches the code.
+- **`MIN_SEG = 1024`:** the shortest database segment per block. With 4,096, the 100k-passage RAG corpus got only 25 blocks for 40 SMs at batch 1. The section writes `fused_small_db.csv` and reports the fastest setting.
+
 **The model** (`bench/roofline.py`). Per call with B queries:
 
 | | Formula | Notes |

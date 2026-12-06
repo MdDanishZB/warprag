@@ -59,9 +59,9 @@ def test_fused_tiny_database(n):
         assert (I[:, m:] == -1).all()
 
 
-@pytest.mark.parametrize("nq", [1, 7, 8, 9, 300])
+@pytest.mark.parametrize("nq", [1, 2, 7, 8, 9, 300])
 def test_engine_batch_sizes(nq):
-    """CudaFusedBruteForce picks q1 below 8 queries and q8 from 8 up; both must be exact."""
+    """CudaFusedBruteForce picks q1 for a single query and q8 from 2 up; both must be exact."""
     from baselines.common import to_numpy
     from engine.fused import CudaFusedBruteForce
 
