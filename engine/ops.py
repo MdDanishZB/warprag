@@ -122,13 +122,19 @@ def merge_uniform(pd: cp.ndarray, pi: cp.ndarray, K: int):
 # ---------------------------------------------------------------- fused distance + top-k (Phase 2)
 FUSED_Q8 = 8       # queries per block in fused_topk_q8 (= warps per block)
 MAX_FUSED_DIM = 1024
-# Batches below this use fused_topk_q1 (one query per block, all 8 warps busy).
-# From 2 queries up, q8 wins in principle: q1 reads the database once *per query*,
-# q8 once per 8 queries. Checked on the T4 by `run_bench --sections fused_tune`.
-FUSED_SMALL_BATCH = 2
-# Shortest database segment per block. 4096 left a 100k-vector database with only
-# 25 blocks for 40 SMs at batch 1; 1024 gives it ~100+ (still >= 32 tiles per block).
-MIN_SEG = 1024
+# Both values below were measured on the T4 with `run_bench --sections fused_tune`
+# (results/sift1m/fused_variants.csv, fused_small_db.csv).
+#
+# Batches below FUSED_SMALL_BATCH use fused_topk_q1. Measured: q1 wins at 1-3 queries,
+# q8 from 4. q1 nominally reads the database once per query, but blocks of different
+# queries for the same segment run side by side (blockIdx.x = query), so the second
+# read mostly hits L2. q8 at tiny batches leaves 8-B of its 8 warps idle and pays two
+# __syncthreads per 64-dim chunk, so it is latency-bound rather than bandwidth-bound.
+FUSED_SMALL_BATCH = 4
+# Shortest database segment per block. Measured on a 100k x 384 database at batch 1:
+# 4096 (25 blocks) was fastest; more, shorter segments add block-merge and final-merge
+# work that outweighs the extra parallelism at sub-millisecond kernel times.
+MIN_SEG = 4096
 
 
 def choose_nseg(query_blocks: int, nx: int, min_seg: int = MIN_SEG, blocks_per_sm: int = 8) -> int:

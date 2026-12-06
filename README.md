@@ -129,10 +129,15 @@ python -m bench.run_bench --dataset sift1m --sections fused --batches 1,4,16,64,
 - **`q1`** (fewer than 8 queries): one query per block. The 8 warps each scan their own 32-vector tiles (`warp_scan_rows` in `common.cuh`), then the block merges their results.
 - **`q8`** (8 or more queries): 8 queries per block. Each database tile is staged once in shared memory and reused by all 8 warps (queries).
 
-**Tuning** (`run_bench --sections fused_tune`). Two settings in `engine/ops.py` were chosen by measurement on the T4:
+**Tuning** (`run_bench --sections fused_tune`). Two settings in `engine/ops.py` were chosen by measurement on the T4. Both measurements contradicted the first guess:
 
-- **`FUSED_SMALL_BATCH = 2`:** only single queries use `q1`. `q1` reads the database once *per query*, while `q8` reads it once per 8 queries, so `q8` should win from 2 queries up. In the first Phase 2 run, batch 4 on `q1` reached only 0.6× of cuBLAS. The section writes `fused_variants.csv` and prints `OK` if the switch point matches the code.
-- **`MIN_SEG = 1024`:** the shortest database segment per block. With 4,096, the 100k-passage RAG corpus got only 25 blocks for 40 SMs at batch 1. The section writes `fused_small_db.csv` and reports the fastest setting.
+- **`FUSED_SMALL_BATCH = 4`** (`fused_variants.csv`): `q1` wins at 1–3 queries (402 / 601 / 618 q/s vs 200 / 373 / 533 for `q8`), and `q8` wins from 4 queries (738 vs 684, and 1,494 vs 724 at 8).
+  - **Expected:** `q1` reads the database once per query, so `q8` should win from 2 queries.
+  - **Why it doesn't:** blocks of different queries for the same segment run side by side, so the repeated reads mostly hit L2.
+  - **Why `q8` is slow at tiny batches:** most of its 8 warps sit idle, and it waits on two `__syncthreads` per 64-dim chunk. That makes it latency-bound, not bandwidth-bound (200 q/s at batch 1).
+- **`MIN_SEG = 4096`** (`fused_small_db.csv`): on a 100k × 384 database at batch 1, 25 segments took 0.89 ms, 98 took 0.97 ms and 320 took 1.15 ms.
+  - **Expected:** more blocks would fill the 40 SMs better.
+  - **Why it doesn't:** at sub-millisecond kernel times, the extra block-merge and final-merge work costs more than the added parallelism.
 
 **The model** (`bench/roofline.py`). Per call with B queries:
 
