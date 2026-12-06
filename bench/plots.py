@@ -135,11 +135,34 @@ def fig_fused_speedup(res: Path):
                   "batch size (queries per call)", "speedup (x)")
 
 
+def fig_cluster_sizes(res: Path):
+    """IVF list sizes, largest first: the load imbalance that Phase 4 targets."""
+    p = res / "cluster_sizes.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p)
+    fig, ax = new_figure()
+    colors = {"warprag-ivf": "warprag-ivf-naive", "faiss-ivf": "faiss-ivf-gpu"}
+    for method, g in df.groupby("method", sort=False):
+        s = g["size"].sort_values(ascending=False).to_numpy()
+        style = method_style(colors.get(method, method)) | {"marker": None}
+        ax.plot(range(1, len(s) + 1), s, label=f"{method} (max {s.max():,} = {s.max() / s.mean():.1f}x mean)",
+                **style)
+    mean = df.groupby("method")["size"].mean().iloc[0]
+    ax.axhline(mean, color=INK_MUTED, linewidth=1, linestyle=":")
+    ax.annotate(f"mean {mean:,.0f}", (len(s) * 0.75, mean), textcoords="offset points", xytext=(0, 4),
+                fontsize=8, color=INK_MUTED)
+    ax.set_xscale("log")
+    return finish(fig, ax, "IVF list sizes, largest first (one GPU block scans one list)",
+                  "list rank (log)", "vectors in list")
+
+
 FIGURES = {
     "fig_qps_vs_batch.png": fig_qps_vs_batch,
     "fig_recall_qps.png": fig_recall_qps,
     "fig_roofline.png": fig_roofline,
     "fig_fused_speedup.png": fig_fused_speedup,
+    "fig_cluster_sizes.png": fig_cluster_sizes,
 }
 
 

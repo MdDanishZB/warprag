@@ -27,6 +27,11 @@ from rag.build_corpus import load_passages  # noqa: E402
 from rag.embed import embed_query, embeddings_path  # noqa: E402
 
 
+def _warprag_ivf():
+    from engine.ivf import CudaIVF
+    return CudaIVF(nlist=256, nprobe=16)  # ~390 passages per list for the 100k-passage corpus
+
+
 def _warprag_fused():
     from engine.fused import CudaFusedBruteForce
     return CudaFusedBruteForce()
@@ -50,6 +55,7 @@ def _faiss_flat():
 # name -> zero-argument factory returning an unbuilt searcher
 ENGINE_FACTORIES = {
     "warprag-fused": _warprag_fused,
+    "warprag-ivf": _warprag_ivf,
     "warprag-twostep": _warprag_twostep,
     "torch-flat-gpu": _torch_bf,
     "faiss-flat-gpu": _faiss_flat,
@@ -87,11 +93,14 @@ class RAGPipeline:
                 self.engine_errors[name] = str(e)
         return names
 
-    def retrieve(self, question: str, engine: str = DEFAULT_ENGINE, k: int = 5) -> dict:
+    def retrieve(self, question: str, engine: str = DEFAULT_ENGINE, k: int = 5,
+                 nprobe: int | None = None) -> dict:
         t0 = time.perf_counter()
         q = embed_query(question)
         t1 = time.perf_counter()
         searcher = self.engine(engine)
+        if nprobe and hasattr(searcher, "set_nprobe"):  # IVF engines only
+            searcher.set_nprobe(nprobe)
         qd = to_device(q) if searcher.device == "cuda" else q
         synchronize()
         t2 = time.perf_counter()
@@ -102,8 +111,9 @@ class RAGPipeline:
         hits = [{**self.passages[int(i)], "distance": float(d)} for i, d in zip(ids, dists) if i >= 0]
         return {"passages": hits, "embed_ms": (t1 - t0) * 1e3, "search_ms": (t3 - t2) * 1e3}
 
-    def ask(self, question: str, engine: str = DEFAULT_ENGINE, k: int = 5) -> dict:
-        r = self.retrieve(question, engine, k)
+    def ask(self, question: str, engine: str = DEFAULT_ENGINE, k: int = 5,
+            nprobe: int | None = None) -> dict:
+        r = self.retrieve(question, engine, k, nprobe)
         if self.generator is not None:
             r["answer"], r["generate_ms"] = self.generator.answer(question, r["passages"])
         else:
@@ -117,11 +127,12 @@ def main() -> None:
     ap.add_argument("question")
     ap.add_argument("--engine", default=DEFAULT_ENGINE, choices=sorted(ENGINE_FACTORIES))
     ap.add_argument("--k", type=int, default=5)
+    ap.add_argument("--nprobe", type=int, default=None, help="lists to probe (IVF engines)")
     ap.add_argument("--no-llm", action="store_true")
     a = ap.parse_args()
     rag = RAGPipeline(use_llm=not a.no_llm)
-    rag.retrieve(a.question, a.engine, a.k)  # warm-up (builds index, loads models)
-    r = rag.ask(a.question, a.engine, a.k)
+    rag.retrieve(a.question, a.engine, a.k, a.nprobe)  # warm-up (builds index, loads models)
+    r = rag.ask(a.question, a.engine, a.k, a.nprobe)
     for i, p in enumerate(r["passages"], 1):
         print(f"[{i}] ({p['distance']:.3f}) {p['title']}: {p['text'][:160]}...")
     print(f"\nAnswer: {r['answer']}")

@@ -5,7 +5,8 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 **Status:**
 - Phase 0 (setup, baselines, RAG vertical slice): done and verified on a Kaggle T4.
 - Phase 1 (CUDA brute force: tiled distance + warp-select top-k): done and verified on Kaggle.
-- Phase 2 (Contribution A, fused distance + top-k): written; next step is running it on Kaggle.
+- Phase 2 (Contribution A, fused distance + top-k): done, measured and tuned on Kaggle.
+- Phase 3 (GPU k-means, IVF build, naive IVF scan): written; next step is running it on Kaggle.
 
 ## Layout
 
@@ -18,10 +19,15 @@ warprag/
                 topk.cu      warp-select top-K, one warp per (row, split) (Phase 1)
                 merge.cu     merge partial top-K lists per query (Phase 1, reused later)
                 fused_topk.cu  fused distance + top-K, q1 / q8 variants (Phase 2)
+                kmeans.cu      k-means update: atomicAdd sums + counts, divide (Phase 3)
+                ivf_build.cu   list counts, single-block prefix sum, scatter into lists (Phase 3)
+                ivf_scan.cu    naive IVF scan: one block per (query, probed list) (Phase 3)
   engine/       cuda_loader.py  loads kernels, template instantiation, smoke test
                 ops.py          Python launchers for every kernel
                 brute.py        CudaBruteForce: two-step exact search (tiled or cuBLAS distances)
                 fused.py        CudaFusedBruteForce + fused_search (Phase 2)
+                kmeans.py       train_kmeans: GPU Lloyd iterations, empty-cluster re-seeding (Phase 3)
+                ivf.py          CudaIVF: build (k-means, assign, scan, scatter) and search (Phase 3)
   baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
   bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style
   rag/          build_corpus, embed, generate, pipeline
@@ -148,6 +154,48 @@ python -m bench.run_bench --dataset sift1m --sections fused --batches 1,4,16,64,
 | Two-step traffic | fused traffic + 2·4·B·N bytes | writing then re-reading the distance matrix; intensity capped near d/4 = 32 for SIFT |
 
 The T4's ridge point is ≈ 25 FLOP/byte. This is a compulsory-traffic model, not a hardware-counter measurement; Kaggle doesn't expose counters.
+
+## Phase 3 checklist
+
+| Done when | How to check |
+|---|---|
+| IVF builds on the GPU | `pytest tests/test_ivf.py` (prefix sum, k-means update, layout: every vector exactly once and in its nearest centroid's list) |
+| IVF reaches recall@10 ≥ 0.95 at some nprobe | `test_sift1m_ivf_recall`; `run_bench --sections ivf` prints `[PASS] first warprag-ivf point with recall@10 >= 0.95 ...` |
+| Recall vs QPS curve next to FAISS IVF (same nlist) | `results/<ds>/fig_recall_qps.png` (`ivf_sweep.csv`) |
+| Cluster-size histogram | `results/<ds>/fig_cluster_sizes.png` (`cluster_sizes.csv`) |
+| Build time vs FAISS | `results/<ds>/build_ivf.csv` |
+
+```bash
+python -m pytest tests/test_ivf.py -q -p no:warnings -rP
+```
+
+```bash
+python -m bench.run_bench --dataset sift1m --sections ivf --repeat 3 && python -m bench.plots --dataset sift1m
+```
+
+```bash
+python -m rag.pipeline "What causes the seasons on Earth?" --engine warprag-ivf --nprobe 4 --no-llm
+```
+
+**How the IVF index works.**
+
+*Build:*
+1. **k-means** on a 200k-vector sample, 20 iterations with a fixed seed (`kmeans.py`). The assignment step is the fused kernel with K = 1; the update step uses `atomicAdd`. A cluster left empty is re-seeded by splitting the largest one. `atomicAdd` makes the order of floating-point additions vary between runs, so centroids can differ slightly in the last bits even with the same seed.
+2. **Assign** every database vector to its nearest centroid.
+3. **Count** the vectors in each list.
+4. **Prefix sum** of the counts gives each list's start offset. This is the hand-written single-block scan kernel.
+5. **Scatter** every vector into its list, so each list is one contiguous block of memory. `ids` records each vector's original id.
+
+*Search:*
+1. **Coarse search:** the fused kernel with K = nprobe finds each query's nearest centroids.
+2. **List scan:** one thread block per (query, probed list) pair, using the warp tile scanner from Phase 2.
+3. **Merge** each query's partial top-K lists into its final top-K.
+
+`search(..., profile=True)` times each search stage with CUDA events.
+
+The naive scan has two weaknesses, measured here and fixed in Phase 4:
+- A block's work is the length of its list, and k-means lists are very uneven.
+- At batch 1 with nprobe 16 there are only 16 blocks for 40 SMs.
 
 ## Benchmark protocol
 

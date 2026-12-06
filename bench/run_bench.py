@@ -309,8 +309,81 @@ def section_fused_tune(ds, args, out: Path) -> None:
     print(f"  -> fastest min_seg = {best['min_seg']}; engine uses MIN_SEG = {ops.MIN_SEG}")
 
 
+# ---------------------------------------------------------------- section: ivf (Phase 3)
+def section_ivf(ds, args, out: Path) -> None:
+    """WarpRAG IVF (naive scan) vs FAISS-GPU IVF-Flat: build, list sizes, recall vs QPS over nprobe."""
+    from baselines.faiss_bf import FaissIVF
+    from engine.ivf import CudaIVF
+
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq, gt = to_device(ds.xq[:nq]), ds.gt[:nq]
+    big = max(b for b in args.batches if b <= nq)
+    ivf_batches = sorted({16, big} & {b for b in args.batches if b <= nq} or {big})
+    rows, builds = [], []
+
+    ours = CudaIVF(nlist=args.nlist)
+    builds.append({**build_timed(ours, ds.xb), "nlist": args.nlist, **ours.build_stats})
+    st = ours.list_size_stats()
+    print(f"  warprag-ivf build {ours.build_stats['build_s']:.1f} s "
+          f"(k-means {ours.build_stats['train_s']:.1f} s on {ours.build_stats['kmeans_n_train']:,} vectors)")
+    print(f"  list sizes: mean {st['mean']:.0f}, min {st['min']}, max {st['max']} "
+          f"({st['max_over_mean']:.1f}x the mean), std {st['std']:.0f}, empty {st['empty']}")
+    sizes = [pd.DataFrame({"method": "warprag-ivf", "list": np.arange(args.nlist), "size": ours.list_sizes})]
+
+    faiss = None
+    try:
+        faiss = FaissIVF(args.nlist, gpu=True)
+        builds.append({**build_timed(faiss, ds.xb), "nlist": args.nlist})
+        sizes.append(pd.DataFrame({"method": "faiss-ivf", "list": np.arange(args.nlist),
+                                   "size": faiss.list_sizes()}))
+    except Exception as e:
+        print(f"  FAISS IVF unavailable: {e}")
+        faiss = None
+
+    for s in [ours] + ([faiss] if faiss else []):
+        for b in ivf_batches:
+            for p in args.nprobes:
+                s.set_nprobe(p)
+                r = _row(s, {"nprobe": p, "nlist": args.nlist},
+                         measure_throughput(s, xq, gt, k, b, args.repeat))
+                rows.append(r)
+                _print(r)
+    _write(rows, out / "ivf_sweep.csv")
+    _write(builds, out / "build_ivf.csv")
+    pd.concat(sizes).to_csv(out / "cluster_sizes.csv", index=False)
+    print(f"  wrote {out / 'cluster_sizes.csv'}")
+
+    # where the time goes inside one batch (CUDA events around each stage)
+    prof = []
+    for p in (4, 16, 64):
+        if p not in args.nprobes:
+            continue
+        for _ in range(3):  # warm-up + keep the last
+            ours.search(xq[:big], k, nprobe=p, profile=True)
+        prof.append({"nprobe": p, "batch": big, **ours.last_profile})
+        lp = ours.last_profile
+        print(f"  profile nprobe={p:>2} batch={big}: coarse {lp['coarse_ms']:.2f} ms | "
+              f"scan {lp['scan_ms']:.2f} ms | merge {lp['merge_ms']:.2f} ms")
+    _write(prof, out / "ivf_profile.csv")
+
+    df = pd.DataFrame(rows)
+    mine = df[(df["method"] == ours.name) & (df["batch"] == big)].sort_values("nprobe")
+    hit = mine[mine["recall10"] >= 0.95]
+    if not hit.empty:
+        r = hit.iloc[0]
+        line = f"nprobe={int(r['nprobe'])}: recall@10 {r['recall10']:.4f}, {r['qps']:,.0f} q/s"
+        if faiss:
+            f = df[(df["method"] == faiss.name) & (df["batch"] == big) & (df["nprobe"] == r["nprobe"])]
+            if not f.empty:
+                line += (f"  | FAISS same nprobe: recall {f.iloc[0]['recall10']:.4f}, "
+                         f"{f.iloc[0]['qps']:,.0f} q/s ({r['qps'] / f.iloc[0]['qps']:.2f}x)")
+        print(f"  [PASS] first warprag-ivf point with recall@10 >= 0.95 at batch {big}: {line}")
+    else:
+        print(f"  [CHECK] warprag-ivf never reached recall@10 0.95 (max {mine['recall10'].max():.4f})")
+
+
 SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused,
-            "fused_tune": section_fused_tune}
+            "fused_tune": section_fused_tune, "ivf": section_ivf}
 
 
 # ---------------------------------------------------------------- main
