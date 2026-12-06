@@ -14,9 +14,18 @@ Search (per batch of queries)
 Only nprobe of the nlist lists are read, e.g. 16 / 1024 = 1.6% of the
 database, at the cost of missing neighbours that fell into lists not probed
 (recall < 1). nprobe trades recall for speed.
+
+Scan modes (Phase 4)
+  naive    one block per (query, probed list): ivf_scan.cu
+  chunked  probed lists cut into `chunk`-vector work items, one block each
+           (load balanced): ivf_scan_chunked.cu
+`with_mode()` gives a second engine over the same index, so both modes are
+compared on identical data. `search(..., instrument=True)` records the SM
+timeline of the scan kernel in `last_timeline` (see instrument/timeline.py).
 """
 from __future__ import annotations
 
+import copy
 import time
 
 import cupy as cp
@@ -32,13 +41,26 @@ class CudaIVF:
     includes_transfer = False
 
     def __init__(self, nlist: int = 1024, nprobe: int = 16, train_size: int = 200_000,
-                 niter: int = 20, seed: int = 1234, mode: str = "naive"):
-        if mode != "naive":
-            raise ValueError("Phase 3 implements mode='naive' (the chunked scan comes in Phase 4)")
+                 niter: int = 20, seed: int = 1234, mode: str = "naive", chunk: int = 512):
         self.nlist, self.nprobe, self.train_size, self.niter, self.seed = nlist, nprobe, train_size, niter, seed
-        self.mode = mode
-        self.name = f"warprag-ivf-{mode}"
+        self._set_mode(mode, chunk)
         self.last_profile: dict | None = None
+        self.last_timeline: np.ndarray | None = None
+
+    def _set_mode(self, mode: str, chunk: int) -> None:
+        if mode not in ("naive", "chunked"):
+            raise ValueError("mode must be 'naive' or 'chunked'")
+        if chunk < 1:
+            raise ValueError("chunk must be >= 1")
+        self.mode, self.chunk = mode, chunk
+        self.name = f"warprag-ivf-{mode}"
+
+    def with_mode(self, mode: str, chunk: int | None = None) -> "CudaIVF":
+        """Another engine sharing this index (no copy of the GPU arrays), with a different scan mode."""
+        other = copy.copy(self)
+        other._set_mode(mode, chunk or self.chunk)
+        other.last_profile = other.last_timeline = None
+        return other
 
     # ------------------------------------------------------------ build
     def build(self, xb) -> None:
@@ -78,27 +100,46 @@ class CudaIVF:
         _, probes = fused_search(Q, self.centroids, self.cnorm, nprobe)
         return cp.ascontiguousarray(probes)
 
-    def search(self, xq, k: int, nprobe: int | None = None, profile: bool = False):
+    def search(self, xq, k: int, nprobe: int | None = None, profile: bool = False,
+               instrument: bool = False):
+        """profile=True: per-stage times (CUDA events) in last_profile.
+        instrument=True: per-block SM timeline of the scan kernel in last_timeline (numpy, n_blocks x 4)."""
         Q = ops.as_f32(xq)
         p = min(nprobe or self.nprobe, self.nlist)
         if p > ops.KS[-1]:
             raise ValueError(f"nprobe <= {ops.KS[-1]} supported (compiled top-K sizes)")
         K = ops.pick_K(k)
-        if profile:
-            ev = [cp.cuda.Event() for _ in range(4)]
-            ev[0].record()
+        marks = []
+
+        def mark(name):
+            if profile:
+                ev = cp.cuda.Event()
+                ev.record()
+                marks.append((name, ev))
+
+        mark("start")
         probes = self.probe(Q, p)
-        if profile:
-            ev[1].record()
-        pd, pi = ops.ivf_scan_naive(Q, self.Xl, self.norm_l, self.ids, self.list_off, probes, K)
-        if profile:
-            ev[2].record()
-        D, I = (pd[:, 0, :], pi[:, 0, :]) if p == 1 else ops.merge_uniform(pd, pi, K)
+        mark("coarse")
+        if self.mode == "naive":
+            pd, pi, tl = ops.ivf_scan_naive(Q, self.Xl, self.norm_l, self.ids, self.list_off, probes, K,
+                                            instrument)
+            mark("scan")
+            D, I = (pd[:, 0, :], pi[:, 0, :]) if p == 1 else ops.merge_uniform(pd, pi, K)
+            n_blocks = Q.shape[0] * p
+        else:
+            items = ops.make_work_items(probes, self.list_off, self.chunk)
+            mark("work_items")
+            pd, pi, tl = ops.ivf_scan_chunked(Q, self.Xl, self.norm_l, self.ids, items, K, instrument)
+            mark("scan")
+            D, I = ops.merge_partials(pd, pi, items["query_off"], K)
+            n_blocks = items["n_items"]
         D = D + ops.row_norms(Q)[:, None]
+        mark("merge")
         if profile:
-            ev[3].record()
-            ev[3].synchronize()
-            self.last_profile = {"coarse_ms": cp.cuda.get_elapsed_time(ev[0], ev[1]),
-                                 "scan_ms": cp.cuda.get_elapsed_time(ev[1], ev[2]),
-                                 "merge_ms": cp.cuda.get_elapsed_time(ev[2], ev[3])}
+            marks[-1][1].synchronize()
+            self.last_profile = {f"{name}_ms": cp.cuda.get_elapsed_time(a, b)
+                                 for (_, a), (name, b) in zip(marks, marks[1:])}
+            self.last_profile["blocks"] = n_blocks
+        if instrument:
+            self.last_timeline = cp.asnumpy(tl)
         return D[:, :k], I[:, :k]

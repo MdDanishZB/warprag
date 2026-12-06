@@ -227,20 +227,79 @@ def ivf_scatter(X: cp.ndarray, xnorm: cp.ndarray, assign: cp.ndarray, offsets: c
 SCAN_WARPS = 4  # must match ivf_scan.cu
 
 
+_dummy_tl = None
+
+
+def _timeline(nblocks: int, instrument: bool) -> cp.ndarray:
+    """Per-block records [smid, start ns, end ns, nvec] (uint64), or a 1-record dummy when off."""
+    global _dummy_tl
+    if instrument:
+        return cp.zeros((max(nblocks, 1), 4), dtype=cp.uint64)
+    if _dummy_tl is None:
+        _dummy_tl = cp.zeros((1, 4), dtype=cp.uint64)
+    return _dummy_tl
+
+
+def _tf(flag: bool) -> str:
+    return "true" if flag else "false"
+
+
 def ivf_scan_naive(Q: cp.ndarray, Xl: cp.ndarray, norm_l: cp.ndarray, ids: cp.ndarray,
-                   list_off: cp.ndarray, probes: cp.ndarray, K: int):
-    """One block per (query, probed list). Returns partial lists pd, pi of shape (nq, nprobe, K)."""
+                   list_off: cp.ndarray, probes: cp.ndarray, K: int, instrument: bool = False):
+    """One block per (query, probed list). Returns pd, pi (nq, nprobe, K) and the timeline (or None)."""
     nq, dim = Q.shape
     nprobe = probes.shape[1]
     pd = cp.empty((nq, nprobe, K), dtype=cp.float32)
     pi = cp.empty((nq, nprobe, K), dtype=cp.int32)
+    tl = _timeline(nq * nprobe, instrument)
     if nq * nprobe:
-        get_kernel("ivf_scan.cu", f"ivf_scan_naive<{K}>")(
+        get_kernel("ivf_scan.cu", f"ivf_scan_naive<{K}, {_tf(instrument)}>")(
             (nq * nprobe,), (SCAN_WARPS * WARP,),
             (Q, Xl, norm_l, ids, list_off, cp.ascontiguousarray(probes, dtype=cp.int32),
-             _i32(nprobe), _i32(dim), pd, pi),
+             _i32(nprobe), _i32(dim), pd, pi, tl),
             shared_mem=4 * dim)
-    return pd, pi
+    return pd, pi, (tl if instrument else None)
+
+
+# ---------------------------------------------------------------- chunked IVF scan (Phase 4)
+def make_work_items(probes: cp.ndarray, list_off: cp.ndarray, chunk: int) -> dict:
+    """Cut every probed list into chunks of `chunk` vectors: count -> exclusive scan -> fill, on the GPU.
+
+    Returns item_q / item_b / item_e (one entry per work item), query_off (nq+1: query q owns
+    items query_off[q] .. query_off[q+1]-1) and n_items. Reading n_items is one host sync.
+    """
+    nq, nprobe = probes.shape
+    npairs = nq * nprobe
+    probes = cp.ascontiguousarray(probes, dtype=cp.int32)
+    grid = ((npairs + THREADS - 1) // THREADS,)
+    nch = cp.empty(npairs, dtype=cp.int32)
+    get_kernel("ivf_scan_chunked.cu", "count_chunks")(grid, (THREADS,),
+                                                     (probes, list_off, _i32(npairs), _i32(chunk), nch))
+    item_off = exclusive_scan(nch)
+    n_items = int(item_off[-1])
+    item_q, item_b, item_e = (cp.empty(max(n_items, 1), dtype=cp.int32) for _ in range(3))
+    get_kernel("ivf_scan_chunked.cu", "fill_work_items")(
+        grid, (THREADS,),
+        (probes, list_off, item_off, _i32(npairs), _i32(nprobe), _i32(chunk), item_q, item_b, item_e))
+    return {"item_q": item_q, "item_b": item_b, "item_e": item_e, "n_items": n_items,
+            "query_off": cp.ascontiguousarray(item_off[::nprobe])}
+
+
+def ivf_scan_chunked(Q: cp.ndarray, Xl: cp.ndarray, norm_l: cp.ndarray, ids: cp.ndarray,
+                     items: dict, K: int, instrument: bool = False):
+    """One block per work item (chunk). Returns pd, pi (n_items, K) and the timeline (or None)."""
+    dim = Q.shape[1]
+    n = items["n_items"]
+    pd = cp.empty((max(n, 1), K), dtype=cp.float32)
+    pi = cp.empty((max(n, 1), K), dtype=cp.int32)
+    tl = _timeline(n, instrument)
+    if n:
+        get_kernel("ivf_scan_chunked.cu", f"ivf_scan_chunked<{K}, {_tf(instrument)}>")(
+            (n,), (SCAN_WARPS * WARP,),
+            (Q, Xl, norm_l, ids, items["item_q"], items["item_b"], items["item_e"], _i32(dim),
+             pd, pi, tl),
+            shared_mem=4 * dim)
+    return pd, pi, (tl[:n] if instrument else None)
 
 
 # ---------------------------------------------------------------- diagnostics
@@ -251,7 +310,8 @@ def topk_resources() -> list[dict]:
         for fname, name in (("topk.cu", f"topk_rows<{K}>"), ("merge.cu", f"merge_partials<{K}>"),
                             ("fused_topk.cu", f"fused_topk_q1<{K}>"),
                             ("fused_topk.cu", f"fused_topk_q8<{K}>"),
-                            ("ivf_scan.cu", f"ivf_scan_naive<{K}>")):
+                            ("ivf_scan.cu", f"ivf_scan_naive<{K}, false>"),
+                            ("ivf_scan_chunked.cu", f"ivf_scan_chunked<{K}, false>")):
             rows.append({"kernel": name, "K": K, **kernel_resources(get_kernel(fname, name))})
     for fname, name in (("distance.cu", "l2_dist_tiled"), ("distance.cu", "row_norms")):
         rows.append({"kernel": name, "K": None, **kernel_resources(get_kernel(fname, name))})

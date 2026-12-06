@@ -8,6 +8,7 @@
 // Phase 1: warp-select top-k (LaneQueue + warp_merge_write).
 // Phase 2: block-level merge (block_merge_write) and the warp-private tile
 //          scanner (warp_scan_rows), reused by the Phase 3-4 IVF list scans.
+// Phase 4: per-block timing record for the SM timeline (wr_record_block).
 #pragma once
 
 #define WR_WARP 32
@@ -183,4 +184,20 @@ __device__ __forceinline__ void warp_scan_rows(const float* __restrict__ sq,
             q.insert(xnorm[p] - 2.f * acc, ids ? ids[p] : (int)p);
         }
     }
+}
+
+// ============================================================================
+// SM-timeline instrumentation (Phase 4). Thread 0 of an instrumented block
+// writes one record of 4 x u64: [SM id, start ns, end ns, vectors scanned].
+// The start is read at block entry, the end after the block's final merge.
+// %globaltimer is a GPU-wide nanosecond clock (its update granularity is
+// coarser than 1 ns on some GPUs, so very short blocks look quantised).
+// ============================================================================
+__device__ __forceinline__ void wr_record_block(unsigned long long* tl, long long blk,
+                                                unsigned long long t_start, long long nvec) {
+    unsigned long long* r = tl + blk * 4;
+    r[0] = wr_smid();
+    r[1] = t_start;
+    r[2] = wr_globaltimer();
+    r[3] = (unsigned long long)nvec;
 }
