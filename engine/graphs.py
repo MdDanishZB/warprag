@@ -53,13 +53,21 @@ class GraphedSearch:
                 self.graph = self.stream.end_capture()
 
     def set_queries(self, xq) -> None:
-        q = ops.as_f32(xq)
-        if q.shape != self.xq.shape:
-            raise ValueError(f"graph was captured for queries of shape {self.xq.shape}, got {q.shape}")
+        # self.stream is non-blocking: it does NOT wait for work queued on other streams. So
+        # (1) make it wait for whatever the caller has queued so far (e.g. the kernel that
+        # produced xq), and (2) do the host->GPU upload on self.stream itself. Without this
+        # the copy below can read the queries before they have arrived (a race that showed
+        # up at batch 4 on the T4).
+        self.stream.wait_event(cp.cuda.get_current_stream().record())
         with self.stream:
+            q = ops.as_f32(xq)
+            if q.shape != self.xq.shape:
+                raise ValueError(f"graph was captured for queries of shape {self.xq.shape}, got {q.shape}")
             self.xq[...] = q
 
     def replay(self):
+        """Launch the graph. The outputs are ready once self.stream is synchronized
+        (or for work queued on self.stream afterwards)."""
         self.graph.launch(self.stream)
         return self.out
 
