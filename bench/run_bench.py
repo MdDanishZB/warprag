@@ -1,10 +1,12 @@
 """WarpRAG benchmark runner.
 
-    python -m bench.run_bench --dataset sift1m --sections baselines
+    python -m bench.run_bench --dataset sift1m --sections all      # everything for the report (~1 h)
     python -m bench.run_bench --dataset sift1m --sections baselines --quick
 
-Phase 0 has one section, `baselines`: NumPy (CPU), PyTorch (GPU), FAISS Flat
-and IVF-Flat (CPU and GPU). Later phases register more sections in SECTIONS.
+Sections (SECTIONS below): baselines (Phase 0), brute (1), fused, fused_tune (2),
+ivf (3), balance (4), latency, transfer, scale (5). `all` runs ALL_SECTIONS. A
+section that crashes is reported and skipped, so one failure does not lose a
+long background run; per-section status and run times go to meta.json.
 
 Protocol (build plan, Phase 5):
   * throughput: the first `--max-queries` queries processed in batches of B;
@@ -499,8 +501,198 @@ def section_balance(ds, args, out: Path) -> None:
         print(f"    {cname:<7} " + " | ".join(parts))
 
 
+# ---------------------------------------------------------------- section: latency (Phase 5)
+def _graph_latency(g, xq, n_calls: int, warmup: int = 10) -> dict:
+    """Per-call latency of graph replay; new queries are copied in before each call, outside the timing."""
+    import cupy as cp
+
+    nq, ms = xq.shape[0], []
+    a, b = cp.cuda.Event(), cp.cuda.Event()
+    for i in range(n_calls + warmup):
+        g.set_queries(xq[(i * g.batch) % (nq - g.batch + 1):][:g.batch])
+        a.record(g.stream)
+        g.replay()
+        b.record(g.stream)
+        b.synchronize()
+        if i >= warmup:
+            ms.append(cp.cuda.get_elapsed_time(a, b))
+    ms = np.asarray(ms)
+    return {"lat_p50_ms": float(np.percentile(ms, 50)), "lat_p99_ms": float(np.percentile(ms, 99)),
+            "lat_max_ms": float(ms.max()), "lat_calls": len(ms)}
+
+
+def section_latency(ds, args, out: Path) -> None:
+    """Single-query latency (one query per call, p50 / p99 over many calls) for every GPU method,
+    plus CUDA Graph replay for the engines that can be captured."""
+    from baselines.faiss_bf import FaissFlat, FaissIVF
+    from baselines.torch_bf import TorchBruteForce
+    from engine.brute import CudaBruteForce
+    from engine.fused import CudaFusedBruteForce
+    from engine.graphs import GraphedSearch
+    from engine.ivf import CudaIVF
+
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq = to_device(ds.xq[:nq])
+    n_calls, p = args.latency_calls, args.balance_nprobe
+    rows = []
+
+    def run(s, graph: bool = False):
+        r = measure_latency(s, xq, k, 1, n_calls=n_calls)
+        rows.append({"method": s.name, "kind": "exact" if "ivf" not in s.name else f"ivf nprobe={p}",
+                     "graph": False, **r})
+        print(f"  {s.name:<26} p50 {r['lat_p50_ms']:7.3f} ms   p99 {r['lat_p99_ms']:7.3f} ms", flush=True)
+        if graph:
+            try:
+                g = GraphedSearch(s, k=k, batch=1)
+                D0, _ = s.search(xq[:1], k)
+                g.set_queries(xq[:1])
+                D1, _ = g.replay()
+                g.stream.synchronize()
+                ok = bool(np.allclose(to_numpy(D0), to_numpy(D1), rtol=1e-5, atol=1e-4))
+                r = _graph_latency(g, xq, n_calls)
+                rows.append({"method": s.name + "+graph", "kind": rows[-1]["kind"], "graph": True,
+                             "graph_matches": ok, **r})
+                print(f"  {s.name + '+graph':<26} p50 {r['lat_p50_ms']:7.3f} ms   p99 {r['lat_p99_ms']:7.3f} ms"
+                      f"   (replay matches search: {ok})", flush=True)
+                del g
+            except Exception as e:
+                print(f"  {s.name}: CUDA Graph capture failed ({type(e).__name__}: {e})")
+
+    for make, graph in ((lambda: CudaFusedBruteForce(), True), (lambda: CudaBruteForce("tiled"), False),
+                        (lambda: CudaBruteForce("cublas"), False), (lambda: TorchBruteForce(), False),
+                        (lambda: FaissFlat(gpu=True), False)):
+        try:
+            s = make()
+            s.build(ds.xb)
+        except Exception as e:
+            print(f"  skipped: {e}")
+            continue
+        run(s, graph)
+        del s
+        free_gpu_memory()
+
+    base = CudaIVF(nlist=args.nlist, nprobe=p)
+    base.build(ds.xb)
+    run(base.with_mode("naive"), graph=True)
+    run(base.with_mode("chunked", args.chunk), graph=True)  # expected to fail capture: host sync
+    del base
+    free_gpu_memory()
+    try:
+        f = FaissIVF(args.nlist, nprobe=p, gpu=True)
+        f.build(ds.xb)
+        run(f)
+        del f
+    except Exception as e:
+        print(f"  skipped FAISS IVF: {e}")
+    free_gpu_memory()
+    _write(rows, out / "latency.csv")
+
+
+# ---------------------------------------------------------------- section: transfer (Phase 5)
+def section_transfer(ds, args, out: Path) -> None:
+    """Host<->GPU copy cost, reported separately from kernel time: queries in (B x d float32,
+    from ordinary pageable host memory) and results out (B x k distances + ids)."""
+    import cupy as cp
+
+    from bench.timer import time_gpu
+
+    rows = []
+    for b in [x for x in args.batches if x <= ds.xq.shape[0]]:
+        q = np.ascontiguousarray(ds.xq[:b])
+        Dg = cp.zeros((b, args.k), dtype=cp.float32)
+        Ig = cp.zeros((b, args.k), dtype=cp.int32)
+        h2d = time_gpu(lambda: cp.asarray(q), warmup=3, repeat=20)
+        d2h = time_gpu(lambda: (cp.asnumpy(Dg), cp.asnumpy(Ig)), warmup=3, repeat=20)
+        rows.append({"batch": b, "h2d_bytes": q.nbytes, "h2d_ms": h2d.median_ms,
+                     "d2h_bytes": Dg.nbytes + Ig.nbytes, "d2h_ms": d2h.median_ms,
+                     "h2d_gbs": q.nbytes / (h2d.median_ms / 1e3) / 1e9})
+        print(f"  batch {b:>5}: queries in {q.nbytes / 1024:8.1f} KB {h2d.median_ms:.3f} ms | "
+              f"results out {(Dg.nbytes + Ig.nbytes) / 1024:7.1f} KB {d2h.median_ms:.3f} ms")
+    _write(rows, out / "transfer.csv")
+
+
+# ---------------------------------------------------------------- section: scale (Phase 5)
+def scale_memory_gb(n: int, dim: int, method: str, mem_budget_gb: float = 1.0) -> float:
+    """Rough peak GPU memory (GB) to build + search `method` on n vectors (float32)."""
+    db = n * dim * 4 / 1e9
+    norms = n * 4 / 1e9
+    if method == "warprag-fused":
+        return db + norms + 0.2
+    if method == "warprag-twostep":
+        return db + norms + mem_budget_gb + 0.2
+    if method == "warprag-ivf":  # original + reordered copy during the build, ids, norms
+        return 2 * db + 3 * norms + 0.5
+    raise ValueError(method)
+
+
+def synthetic_gpu(n: int, dim: int, n_centers: int = 1024, seed: int = 0):
+    """Clustered random vectors generated directly on the GPU (no host copy of the big array)."""
+    import cupy as cp
+
+    cp.random.seed(seed)
+    centers = cp.random.standard_normal((n_centers, dim), dtype=cp.float32) * 4
+    X = cp.empty((n, dim), dtype=cp.float32)
+    step = 1_000_000
+    for s in range(0, n, step):
+        m = min(step, n - s)
+        X[s:s + m] = centers[cp.random.randint(0, n_centers, m)] + \
+            cp.random.standard_normal((m, dim), dtype=cp.float32)
+    return X
+
+
+def section_scale(ds, args, out: Path) -> None:
+    """Latency (batch 1, p50) and throughput (batch 256) vs database size on synthetic 128-d data,
+    with a memory check before each run. IVF uses nlist=4096 and nprobe=balance_nprobe at every size."""
+    import cupy as cp
+
+    from engine.brute import CudaBruteForce
+    from engine.fused import CudaFusedBruteForce
+    from engine.ivf import CudaIVF
+
+    dim, k = 128, args.k
+    cp.random.seed(1)
+    xq = cp.random.standard_normal((512, dim), dtype=cp.float32) * 4
+    rows = []
+    makers = {"warprag-fused": lambda: CudaFusedBruteForce(),
+              "warprag-twostep": lambda: CudaBruteForce("tiled"),
+              "warprag-ivf": lambda: CudaIVF(nlist=args.scale_nlist, nprobe=args.balance_nprobe)}
+    for n in args.scale_sizes:
+        for method, make in makers.items():
+            free_gpu_memory()
+            free_gb = cp.cuda.Device().mem_info[0] / 1e9
+            need = scale_memory_gb(n, dim, method)
+            if need > 0.9 * free_gb:
+                print(f"  n={n:>11,} {method:<16} skipped: needs ~{need:.1f} GB, {free_gb:.1f} GB free")
+                rows.append({"n": n, "method": method, "skipped": True, "need_gb": need, "free_gb": free_gb})
+                continue
+            X = synthetic_gpu(n, dim)
+            s = make()
+            pool = cp.get_default_memory_pool()
+            t0 = time.perf_counter()
+            s.build(X)
+            synchronize()
+            build_s = time.perf_counter() - t0
+            del X
+            free_gpu_memory()
+            mem_gb = pool.used_bytes() / 1e9  # what the built index keeps
+            lat = measure_latency(s, xq, k, 1, n_calls=args.scale_calls, warmup=3)
+            st = time_fn(lambda: run_batches(s, xq[:256], k, 256), "cuda", warmup=1, repeat=3)
+            rows.append({"n": n, "method": method, "skipped": False, "build_s": build_s, "index_gb": mem_gb,
+                         **lat, "qps_b256": 256 / (st.median_ms / 1e3)})
+            print(f"  n={n:>11,} {method:<16} build {build_s:6.1f} s  index {mem_gb:5.2f} GB  "
+                  f"batch-1 p50 {lat['lat_p50_ms']:8.3f} ms  batch-256 {rows[-1]['qps_b256']:>9,.0f} q/s",
+                  flush=True)
+            del s
+            free_gpu_memory()
+    _write(rows, out / "scale.csv")
+
+
 SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused,
-            "fused_tune": section_fused_tune, "ivf": section_ivf, "balance": section_balance}
+            "fused_tune": section_fused_tune, "ivf": section_ivf, "balance": section_balance,
+            "latency": section_latency, "transfer": section_transfer, "scale": section_scale}
+# `--sections all`: everything the report needs, in one run (fused also re-measures both two-step
+# variants; fused_tune and brute are earlier tuning / phase steps and are not repeated).
+ALL_SECTIONS = ["baselines", "fused", "ivf", "balance", "latency", "transfer", "scale"]
 
 
 # ---------------------------------------------------------------- main
@@ -538,10 +730,17 @@ def parse_args(argv=None):
     ap.add_argument("--chunk", type=int, default=512, help="chunk size for the chunked IVF scan")
     ap.add_argument("--balance-nprobe", type=int, default=16, help="nprobe for the balance section")
     ap.add_argument("--timeline-batch", type=int, default=64, help="batch size for the SM timelines")
+    ap.add_argument("--latency-calls", type=int, default=300, help="single-query calls per latency method")
+    ap.add_argument("--scale-sizes", default="1000000,5000000,10000000")
+    ap.add_argument("--scale-nlist", type=int, default=4096)
+    ap.add_argument("--scale-calls", type=int, default=50)
     args = ap.parse_args(argv)
     args.batches = [int(b) for b in args.batches.split(",")]
     args.nprobes = [int(p) for p in args.nprobes.split(",")]
+    args.scale_sizes = [int(n) for n in args.scale_sizes.split(",")]
     args.sections = [s.strip() for s in args.sections.split(",") if s.strip()]
+    if args.sections == ["all"]:
+        args.sections = list(ALL_SECTIONS)
     if args.quick:
         args.max_queries, args.repeat, args.cpu_queries = min(args.max_queries, 1024), 2, 32
     unknown = set(args.sections) - set(SECTIONS)
@@ -555,10 +754,25 @@ def main(argv=None) -> None:
     ds = datasets.load(args.dataset)
     print(ds)
     out = paths.results_dir(ds.name)
-    (out / "meta.json").write_text(json.dumps(_meta(args, ds), indent=2, default=str))
+    meta = _meta(args, ds)
+    meta["sections_run"] = {}
     for sec in args.sections:
-        print(f"\n== section: {sec} ==")
-        SECTIONS[sec](ds, args, out)
+        print(f"\n== section: {sec} ==", flush=True)
+        t0 = time.perf_counter()
+        try:
+            SECTIONS[sec](ds, args, out)
+            status = "ok"
+        except Exception as e:  # keep going: one failing section must not lose a long run
+            import traceback
+            traceback.print_exc()
+            status = f"FAILED: {type(e).__name__}: {e}"
+            free_gpu_memory()
+        meta["sections_run"][sec] = {"status": status, "minutes": round((time.perf_counter() - t0) / 60, 2)}
+        print(f"== section {sec}: {status} ({meta['sections_run'][sec]['minutes']} min)", flush=True)
+        (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
+    failed = [s for s, v in meta["sections_run"].items() if v["status"] != "ok"]
+    print(f"\nDone. {len(args.sections) - len(failed)}/{len(args.sections)} sections ok"
+          + (f"; failed: {failed}" if failed else ""))
 
 
 if __name__ == "__main__":

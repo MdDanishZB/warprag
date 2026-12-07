@@ -2,14 +2,18 @@
 
     python -m bench.plots --dataset sift1m
 
-Phase 0 figures (from baselines.csv):
-  fig_qps_vs_batch.png   exact (flat) search throughput vs batch size, log-log
-  fig_recall_qps.png     recall@10 vs queries/s for IVF, one line per method
+Figures (build plan, Phase 5) and the CSVs they read:
+  1 fig_recall_qps.png        recall@10 vs QPS (baselines, ivf_sweep)         main result
+  2 fig_qps_vs_batch.png      exact-search QPS vs batch (baselines, brute_batch, fused_batch)
+  3 fig_roofline.png          roofline (roofline);  fig_fused_speedup.png (fused_batch)
+  4 fig_cluster_sizes.png, fig_balance_qps.png, fig_balance_p99.png,
+    fig_timeline_{kmeans,skewed}.png, fig_chunk_sweep.png                    (Phase 4 CSVs)
+  5 fig_scale.png             latency vs database size (scale)
+  6 table_build_memory.md     build time and memory (build_*, scale)
+  + fig_latency.png           single-query p50/p99 incl. CUDA Graphs (latency)
 
-Later phases add their CSVs (brute_batch.csv, ivf_sweep.csv, ...) to the same
-readers, so the same figures gain the WarpRAG lines automatically.
-Each fig_* function returns a matplotlib Figure (or None if its data is missing),
-so the Gradio dashboard can reuse them.
+A figure whose data is missing is skipped. Each fig_* function returns a
+matplotlib Figure (or None), so the Gradio dashboard can reuse them.
 """
 from __future__ import annotations
 
@@ -263,6 +267,98 @@ def fig_chunk_sweep(res: Path):
                   "queries per second (log)")
 
 
+# ---------------------------------------------------------------- Phase 5: latency, scale, tables
+def _plain_log_ticks(axis) -> None:
+    """Log axis with plain numbers (0.12, 1, 25) instead of 1.2x10^-1 style labels."""
+    from matplotlib.ticker import FuncFormatter
+
+    fmt = FuncFormatter(lambda v, _: f"{v:g}")
+    axis.set_major_formatter(fmt)
+    axis.set_minor_formatter(fmt)
+
+
+def fig_latency(res: Path):
+    """Single-query latency per method: p50 (filled) and p99 (open), log scale; graph = CUDA Graph replay."""
+    p = res / "latency.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p).sort_values("lat_p50_ms", ascending=False).reset_index(drop=True)
+    fig, ax = new_figure(7.5, 0.42 * len(df) + 1.6)
+    for i, r in df.iterrows():
+        base = r["method"].replace("+graph", "")
+        color = method_style(base)["color"]
+        ax.plot([r["lat_p50_ms"], r["lat_p99_ms"]], [i, i], color=color, linewidth=1.5)
+        ax.plot(r["lat_p50_ms"], i, marker="o", markersize=7, color=color, linestyle="none")
+        ax.plot(r["lat_p99_ms"], i, marker="o", markersize=7, markerfacecolor="white", color=color,
+                linestyle="none")
+        ax.annotate(f"{r['lat_p50_ms']:.2f}", (r["lat_p50_ms"], i), textcoords="offset points",
+                    xytext=(-4, 6), ha="right", fontsize=7, color=INK_MUTED)
+    # legend in neutral ink: the marker fill (not the colour) is what p50 / p99 means
+    ax.plot([], [], marker="o", markersize=7, color=INK_MUTED, linestyle="none", label="p50")
+    ax.plot([], [], marker="o", markersize=7, markerfacecolor="white", color=INK_MUTED, linestyle="none",
+            label="p99")
+    labels = [f"{m}  ({k})" for m, k in zip(df["method"], df["kind"])]
+    ax.set_yticks(range(len(df)), labels, fontsize=8)
+    ax.set_xscale("log")
+    _plain_log_ticks(ax.xaxis)
+    ax.grid(True, axis="x")
+    return finish(fig, ax, "Single-query latency (one query per call; dot = p50, ring = p99)",
+                  "milliseconds per call (log)", "")
+
+
+def fig_scale(res: Path):
+    p = res / "scale.csv"
+    if not p.is_file():
+        return None
+    df = pd.read_csv(p)
+    df = df[df["skipped"] == False]  # noqa: E712
+    if df.empty:
+        return None
+    style_of = {"warprag-fused": "warprag-fused", "warprag-twostep": "warprag-twostep",
+                "warprag-ivf": "warprag-ivf-naive"}
+    fig, ax = new_figure()
+    for method, g in df.groupby("method", sort=False):
+        g = g.sort_values("n")
+        ax.plot(g["n"] / 1e6, g["lat_p50_ms"], label=f"{method} (batch 1, p50)", **method_style(style_of[method]))
+        r = g.iloc[-1]
+        ax.annotate(f"{r['lat_p50_ms']:.2f} ms", (r["n"] / 1e6, r["lat_p50_ms"]), textcoords="offset points",
+                    xytext=(6, 0), fontsize=7, color=INK_MUTED, va="center")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    from matplotlib.ticker import NullFormatter
+
+    sizes = sorted(df["n"].unique() / 1e6)
+    ax.set_xticks(sizes, [f"{s:g}M" for s in sizes])
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    _plain_log_ticks(ax.yaxis)
+    return finish(fig, ax, "Search latency vs database size (synthetic 128-d)",
+                  "database size (vectors, log)", "batch-1 latency, p50 (ms, log)")
+
+
+def make_tables(res: Path, out: Path | None = None) -> list[Path]:
+    """Markdown tables for the report: build time and GPU memory per index."""
+    out = out or res
+    frames = [pd.read_csv(res / f) for f in ("build_baselines.csv", "build_fused.csv", "build_ivf.csv")
+              if (res / f).is_file()]
+    written = []
+    if frames:
+        b = pd.concat(frames, ignore_index=True).drop_duplicates("method", keep="last")
+        b = b[b["device"] == "cuda"][["method", "build_s", "gpu_mem_mb"]].sort_values("method")
+        lines = ["| Index (SIFT1M) | Build time (s) | GPU memory (MB) |", "|---|---|---|"]
+        lines += [f"| {r.method} | {r.build_s:.2f} | {r.gpu_mem_mb:,.0f} |" for r in b.itertuples()]
+        if (res / "scale.csv").is_file():
+            s = pd.read_csv(res / "scale.csv")
+            s = s[s["skipped"] == False]  # noqa: E712
+            lines += ["", "| Synthetic size | Method | Build time (s) | Index memory (GB) |", "|---|---|---|---|"]
+            lines += [f"| {int(r.n):,} | {r.method} | {r.build_s:.1f} | {r.index_gb:.2f} |"
+                      for r in s.sort_values(["n", "method"]).itertuples()]
+        path = out / "table_build_memory.md"
+        path.write_text("\n".join(lines) + "\n")
+        written.append(path)
+        print(f"  wrote {path}")
+    return written
+
+
 FIGURES = {
     "fig_qps_vs_batch.png": fig_qps_vs_batch,
     "fig_recall_qps.png": fig_recall_qps,
@@ -274,6 +370,8 @@ FIGURES = {
     "fig_timeline_kmeans.png": lambda res: _fig_timeline(res, "kmeans"),
     "fig_timeline_skewed.png": lambda res: _fig_timeline(res, "skewed"),
     "fig_chunk_sweep.png": fig_chunk_sweep,
+    "fig_latency.png": fig_latency,
+    "fig_scale.png": fig_scale,
 }
 
 
@@ -284,7 +382,11 @@ def make_all(res: Path, out: Path | None = None) -> list[Path]:
     out.mkdir(parents=True, exist_ok=True)
     written = []
     for name, fn in FIGURES.items():
-        fig = fn(res)
+        try:
+            fig = fn(res)
+        except Exception as e:  # one malformed CSV should not stop the other figures
+            print(f"  FAILED {name}: {type(e).__name__}: {e}")
+            continue
         if fig is None:
             print(f"  skipped {name} (no data yet)")
             continue
@@ -303,6 +405,7 @@ def main(argv=None) -> None:
     args = ap.parse_args(argv)
     res = args.results or paths.results_dir(args.dataset)
     make_all(res)
+    make_tables(res)
 
 
 if __name__ == "__main__":

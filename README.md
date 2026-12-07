@@ -7,7 +7,8 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 - Phase 1 (CUDA brute force: tiled distance + warp-select top-k): done and verified on Kaggle.
 - Phase 2 (Contribution A, fused distance + top-k): done, measured and tuned on Kaggle.
 - Phase 3 (GPU k-means, IVF build, naive IVF scan): done and verified on Kaggle.
-- Phase 4 (Contribution B, load-balanced chunked scan and SM timeline): written; next step is running it on Kaggle.
+- Phase 4 (Contribution B, load-balanced chunked scan and SM timeline): done and measured on Kaggle. **Tier 1 complete.**
+- Phase 5 (full evaluation, CUDA Graphs, scale, transfer): written; next step is running it on Kaggle.
 
 ## Layout
 
@@ -29,6 +30,7 @@ warprag/
                 ops.py          Python launchers for every kernel
                 brute.py        CudaBruteForce: two-step exact search (tiled or cuBLAS distances)
                 fused.py        CudaFusedBruteForce + fused_search (Phase 2)
+                graphs.py       GraphedSearch: whole search captured as one CUDA Graph (Phase 5)
                 kmeans.py       train_kmeans: GPU Lloyd iterations, empty-cluster re-seeding (Phase 3)
                 ivf.py          CudaIVF: build (k-means, assign, scan, scatter) and search (Phase 3)
   baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
@@ -236,6 +238,54 @@ A query's items are contiguous, so `merge_partials` reduces them with an offsets
 It shows scheduling and work distribution. It does not show occupancy or memory throughput.
 
 **The skewed index.** Its centroids are random database vectors with no k-means iterations, so dense regions get many lists and some lists grow much longer than others. This makes the imbalance easy to see, next to the normal index where it is mild.
+
+## Phase 5: full evaluation
+
+One command produces everything the report needs:
+
+```bash
+python -m bench.run_bench --dataset sift1m --sections all && python -m bench.plots --dataset sift1m
+```
+
+`all` runs these sections:
+
+| Section | What it measures |
+|---|---|
+| `baselines` | NumPy, PyTorch and FAISS Flat / IVF on CPU and GPU |
+| `fused` | fused vs both two-step variants; roofline |
+| `ivf` | nprobe sweep vs FAISS IVF |
+| `balance` | naive vs chunked scan, p50/p99, chunk sweep, SM timelines |
+| `latency` | single-query p50/p99 for every GPU method, plus CUDA Graph replay |
+| `transfer` | host↔GPU copy time per batch, reported apart from kernel time |
+| `scale` | 1M / 5M / 10M synthetic vectors; checks free GPU memory before each size |
+
+If a section crashes, it is logged and skipped. `results/<ds>/meta.json` records each section's status and run time.
+
+On Kaggle, run it in the background:
+1. Import `notebooks/kaggle_full_run.ipynb` into a new notebook.
+2. Choose *Save Version → Save & Run All*. It takes about 1 hour of GPU time.
+3. Download `warprag_results.zip` from the version's *Output* tab.
+4. Put the results in the repo:
+
+```bash
+cd /Users/mddanishzb/pagp-el/warprag && unzip -o ~/Downloads/warprag_results.zip -d . && git add results && git commit -m "Results: full SIFT1M evaluation on Kaggle T4" && git push
+```
+
+| Figure / table | Content |
+|---|---|
+| `fig_recall_qps.png` | 1. recall@10 vs QPS, all methods (main result) |
+| `fig_qps_vs_batch.png` | 2. exact-search QPS vs batch size |
+| `fig_roofline.png`, `fig_fused_speedup.png` | 3. Contribution A |
+| `fig_cluster_sizes.png`, `fig_balance_*.png`, `fig_timeline_*.png`, `fig_chunk_sweep.png` | 4. Contribution B |
+| `fig_scale.png` | 5. latency vs database size |
+| `table_build_memory.md` | 6. build time and memory |
+| `fig_latency.png` | single-query p50/p99, with and without CUDA Graphs |
+
+**CUDA Graphs** (`engine/graphs.py`). A search is several small kernel launches with Python in between. A graph records them once, and each later search is a single launch.
+- **What it removes:** launch cost and the Python overhead between launches.
+- **What it doesn't remove:** kernel run time.
+- **Which engines can be captured:** the fused brute force and the naive IVF. The chunked IVF can't, because it reads its work-item count on the host, and capture fails with an error, as `test_graphs.py` checks.
+- **Memory safety:** memory allocated during capture comes from a private pool, so buffers the graph writes on replay are never handed to anything else.
 
 ## Benchmark protocol
 
