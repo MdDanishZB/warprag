@@ -598,6 +598,9 @@ def section_adaptive(ds, args, out: Path) -> None:
     g = df[(df.policy == "gain") & (df.batch == big)]
     lam95 = float(g.loc[(g.recall10 - 0.95).abs().idxmin(), "param"])
     s95 = eng.with_policy(gain.with_lam(lam95))
+    model = json.loads((out / "adaptive_model.json").read_text())
+    model["lam_recall95"] = lam95  # default operating point for the RAG pipeline / dashboard
+    (out / "adaptive_model.json").write_text(json.dumps(model))
     w = s95.work(xq, k)
     pd.DataFrame({"query": np.arange(nq), "lists": w["lists"], "vectors": w["vectors"]}).to_csv(
         out / "adaptive_lists_per_query.csv", index=False)
@@ -869,7 +872,7 @@ def _meta(args, ds) -> dict:
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", default="sift1m", help="sift1m | glove100 | synthetic:N")
+    ap.add_argument("--dataset", default="sift1m", help="sift1m | glove100 | rag | synthetic:N")
     ap.add_argument("--sections", default="baselines", help=f"comma list of {sorted(SECTIONS)}")
     ap.add_argument("--quick", action="store_true", help="fewer queries and repeats (smoke run)")
     ap.add_argument("--k", type=int, default=10)

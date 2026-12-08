@@ -37,6 +37,22 @@ def _warprag_ivf_chunked():
     return CudaIVF(nlist=256, nprobe=16, mode="chunked", chunk=128)
 
 
+def _warprag_ivf_adaptive():
+    """Contribution C: query-adaptive IVF with the policy learned on this corpus (SQuAD questions).
+    Trained and benchmarked by: python -m bench.run_bench --dataset rag --nlist 256 --chunk 128
+    --sections adaptive (writes results/rag/adaptive_model.json)."""
+    import json
+    from bench import paths
+    from engine.adaptive import AdaptiveIVF, Gain
+    from engine.ivf import CudaIVF
+    path = paths.results_dir("rag") / "adaptive_model.json"
+    if not path.is_file():
+        raise RuntimeError(f"{path} missing: run the adaptive benchmark on the rag dataset first")
+    model = json.loads(path.read_text())
+    base = CudaIVF(nlist=model["nlist"], mode="chunked", chunk=128)
+    return AdaptiveIVF(base, Gain(model, model.get("lam_recall95", 5e-5)), p1=model["p1"])
+
+
 def _warprag_fused():
     from engine.fused import CudaFusedBruteForce
     return CudaFusedBruteForce()
@@ -62,6 +78,7 @@ ENGINE_FACTORIES = {
     "warprag-fused": _warprag_fused,
     "warprag-ivf": _warprag_ivf,
     "warprag-ivf-chunked": _warprag_ivf_chunked,
+    "warprag-ivf-adaptive": _warprag_ivf_adaptive,
     "warprag-twostep": _warprag_twostep,
     "torch-flat-gpu": _torch_bf,
     "faiss-flat-gpu": _faiss_flat,

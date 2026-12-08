@@ -174,12 +174,28 @@ def synthetic(n: int, dim: int = 128, nq: int = 1000, n_clusters: int = 256,
     return Dataset(f"synthetic{n}", xb, xq, gt)
 
 
+def load_rag() -> Dataset:
+    """The RAG corpus (Simple English Wikipedia passages, MiniLM 384-d, L2-normalised) with SQuAD
+    questions as queries. Needs rag.build_corpus, rag.embed and rag.queries first."""
+    d = paths.data_dir() / "rag"
+    files = [d / f for f in ("embeddings.npy", "queries.npy", "queries_gt.npy")]
+    missing = [f.name for f in files if not f.is_file()]
+    if missing:
+        raise RuntimeError(f"missing {missing} in {d}: run python -m rag.build_corpus, python -m rag.embed "
+                           f"and python -m rag.queries first")
+    xb, xq, gt = (np.load(f) for f in files)
+    return Dataset("rag", np.ascontiguousarray(xb, dtype=np.float32),
+                   np.ascontiguousarray(xq, dtype=np.float32), gt.astype(np.int32))
+
+
 def load(name: str) -> Dataset:
     name = name.lower()
     if name == "sift1m":
         return load_sift1m()
     if name in ("glove100", "glove-100"):
         return load_glove100()
+    if name == "rag":
+        return load_rag()
     if name.startswith("synthetic"):
         n = int(name.split(":")[1]) if ":" in name else 100_000
         return synthetic(n)

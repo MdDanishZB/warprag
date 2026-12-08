@@ -75,6 +75,7 @@ class Gain:
         if model.get("features") != MODEL_FEATURES:
             raise ValueError("model was trained on a different feature set")
         self.model, self.lam, self.name, self.param = model, float(lam), "gain", float(lam)
+        self.k = int(model.get("k", 10))  # features use the k-th distance of the k the model was trained on
         self.trees = ops.GpuTrees(model["trees"])
 
     def with_lam(self, lam: float) -> "Gain":
@@ -204,7 +205,8 @@ class AdaptiveIVF:
     # -------------------------------------------------- search
     def search(self, xq, k: int, profile: bool = False, instrument: bool = False):
         Q = ops.as_f32(xq)
-        K = ops.pick_K(k)
+        kf = getattr(self.policy, "k", k)  # the k a learned policy's features expect
+        K = ops.pick_K(max(k, kf))
         marks = []
 
         def mark(name):
@@ -220,7 +222,7 @@ class AdaptiveIVF:
         mark("coarse")
         D1, I1, _, _ = self.r1.scan(Q, probes[:, :self.p1], K)
         mark("round1")
-        ctx = _Ctx(self, Q, qn, dc, probes, D1, I1, k)
+        ctx = _Ctx(self, Q, qn, dc, probes, D1, I1, kf)
         m = self.policy(ctx)
         self.last_m = m
         mark("policy")
