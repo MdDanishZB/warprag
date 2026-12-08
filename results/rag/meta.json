@@ -1,0 +1,65 @@
+{
+  "timestamp": "2026-12-08T16:33:34+00:00",
+  "platform": "kaggle",
+  "dataset": "Dataset(rag: base (100000, 384), queries (10096, 384), gt (10096, 64), metric=l2)",
+  "args": {
+    "dataset": "rag",
+    "sections": [
+      "ivf",
+      "adaptive"
+    ],
+    "quick": false,
+    "k": 10,
+    "batches": [
+      1,
+      16,
+      256,
+      4096
+    ],
+    "max_queries": 4096,
+    "cpu_queries": 100,
+    "repeat": 5,
+    "nlist": 256,
+    "nprobes": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "no_cpu": true,
+    "chunk": 128,
+    "balance_nprobe": 16,
+    "timeline_batch": 64,
+    "latency_calls": 300,
+    "scale_sizes": [
+      1000000,
+      5000000,
+      10000000
+    ],
+    "scale_nlist": 4096,
+    "scale_calls": 50,
+    "adaptive_p1": 2,
+    "adaptive_retrain": false
+  },
+  "torch": "2.11.0+cu130",
+  "gpu": "Tesla T4",
+  "cupy": "14.0.1",
+  "faiss": "1.14.1",
+  "sections_run": {
+    "ivf": {
+      "status": "ok",
+      "minutes": 1.02,
+      "cupy_mb_still_used": 153.8818359375,
+      "timestamp": "2026-12-08T16:34:39+00:00"
+    },
+    "adaptive": {
+      "status": "ok",
+      "minutes": 7.45,
+      "cupy_mb_still_used": 153.8818359375,
+      "timestamp": "2026-12-08T16:42:07+00:00"
+    }
+  }
+}

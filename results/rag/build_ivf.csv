@@ -1,0 +1,3 @@
+method,device,build_s,gpu_mem_mb,nlist,train_s,assign_scatter_s,kmeans_n_train,kmeans_niter
+warprag-ivf-naive,cuda,2.095961648999946,154.0,256,1.9923515379999799,0.10361011099996631,100000.0,20.0
+faiss-ivf-gpu,cuda,1.2212410089999821,1768.0,256,,,,
