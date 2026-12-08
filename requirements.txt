@@ -16,6 +16,7 @@ transformers
 accelerate
 datasets
 gradio
+plotly
 
 # Optional: GloVe-100 dataset
 h5py
