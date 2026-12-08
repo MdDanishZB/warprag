@@ -229,9 +229,8 @@ class AdaptiveIVF:
     def list_of_vector(self) -> cp.ndarray:
         """(N,) list id of every database vector (by original id)."""
         b = self.base
-        rows = cp.repeat(cp.arange(b.nlist, dtype=cp.int32), cp.diff(b.list_off).astype(cp.int64))
         out = cp.empty(b.ids.shape[0], dtype=cp.int32)
-        out[b.ids] = rows
+        out[b.ids] = row_lists(b.list_off, b.ids.shape[0]).astype(cp.int32)
         return out
 
     def work(self, xq, k: int) -> dict:
@@ -246,6 +245,12 @@ class AdaptiveIVF:
 
 
 # ------------------------------------------------------------------ per-list summaries
+def row_lists(list_off: cp.ndarray, n: int) -> cp.ndarray:
+    """(n,) list id of every row of the list-ordered layout: list l owns rows list_off[l]..list_off[l+1]-1.
+    (cp.repeat cannot take a CuPy array of counts, so use a sorted search over the offsets.)"""
+    return cp.searchsorted(list_off[1:], cp.arange(n, dtype=list_off.dtype), side="right").astype(cp.int64)
+
+
 def list_summaries(ivf: CudaIVF, n_sub: int = 8, niter: int = 10, chunk: int = 32768):
     """Per list: 90th-percentile member distance to the centroid (radius, (nlist,)) and n_sub
     sub-centroids from a batched Lloyd k-means run inside every list at once ((nlist*n_sub, d))."""
@@ -253,7 +258,7 @@ def list_summaries(ivf: CudaIVF, n_sub: int = 8, niter: int = 10, chunk: int = 3
     nlist, d = C.shape
     sizes = cp.diff(off).astype(cp.int64)
     N = Xl.shape[0]
-    row_list = cp.repeat(cp.arange(nlist, dtype=cp.int64), sizes)
+    row_list = row_lists(off, N)
 
     # radius: sort member distances inside each list, take the 90th percentile
     dist = cp.sqrt(cp.maximum(((Xl - C[row_list]) ** 2).sum(axis=1), 0))
