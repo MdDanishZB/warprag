@@ -95,10 +95,26 @@ class CudaIVF:
                 "empty": int((s == 0).sum())}
 
     # ------------------------------------------------------------ search
-    def probe(self, Q: cp.ndarray, nprobe: int) -> cp.ndarray:
-        """Coarse search: ids of the nprobe nearest centroids per query, (nq, nprobe) int32."""
-        _, probes = fused_search(Q, self.centroids, self.cnorm, nprobe)
-        return cp.ascontiguousarray(probes)
+    def probe(self, Q: cp.ndarray, nprobe: int, with_dist: bool = False):
+        """Coarse search: ids of the nprobe nearest centroids per query, (nq, nprobe) int32.
+        with_dist=True also returns their distances (||c||^2 - 2 q.c, ascending; add ||q||^2 for L2)."""
+        dist, probes = fused_search(Q, self.centroids, self.cnorm, nprobe)
+        probes = cp.ascontiguousarray(probes)
+        return (dist, probes) if with_dist else probes
+
+    def scan(self, Q: cp.ndarray, probes: cp.ndarray, K: int, instrument: bool = False):
+        """Scan the lists in `probes` (nq, P; -1 = skip) and merge per query.
+        Returns D (nq, K) WITHOUT ||q||^2, I (nq, K), the timeline (or None) and the block count."""
+        nq, p = probes.shape
+        if self.mode == "naive":
+            pd, pi, tl = ops.ivf_scan_naive(Q, self.Xl, self.norm_l, self.ids, self.list_off, probes, K,
+                                            instrument)
+            D, I = (pd[:, 0, :], pi[:, 0, :]) if p == 1 else ops.merge_uniform(pd, pi, K)
+            return D, I, tl, nq * p
+        items = ops.make_work_items(probes, self.list_off, self.chunk)
+        pd, pi, tl = ops.ivf_scan_chunked(Q, self.Xl, self.norm_l, self.ids, items, K, instrument)
+        D, I = ops.merge_partials(pd, pi, items["query_off"], K)
+        return D, I, tl, items["n_items"]
 
     def search(self, xq, k: int, nprobe: int | None = None, profile: bool = False,
                instrument: bool = False):

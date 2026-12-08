@@ -316,3 +316,33 @@ def topk_resources() -> list[dict]:
     for fname, name in (("distance.cu", "l2_dist_tiled"), ("distance.cu", "row_norms")):
         rows.append({"kernel": name, "K": None, **kernel_resources(get_kernel(fname, name))})
     return rows
+
+
+# ---------------------------------------------------------------- learned search policy (Contribution C)
+class GpuTrees:
+    """Exported gradient-boosted trees (bench.adaptive_common.export_* format) on the GPU."""
+
+    def __init__(self, trees: dict):
+        self.init = np.float32(trees["init"])
+        self.n_features = int(trees["n_features"])
+        self.roots = cp.asarray(trees["roots"], dtype=cp.int32)
+        self.feature = cp.asarray(trees["feature"], dtype=cp.int32)
+        self.threshold = cp.asarray(trees["threshold"], dtype=cp.float32)
+        self.left = cp.asarray(trees["left"], dtype=cp.int32)
+        self.right = cp.asarray(trees["right"], dtype=cp.int32)
+        self.value = cp.asarray(trees["value"], dtype=cp.float32)
+
+
+def tree_predict(X: cp.ndarray, trees: GpuTrees) -> cp.ndarray:
+    """X: (n, F) float32 features -> (n,) float32 predictions, one thread per row."""
+    X = cp.ascontiguousarray(X, dtype=cp.float32)
+    n, f = X.shape
+    if f != trees.n_features:
+        raise ValueError(f"model expects {trees.n_features} features, got {f}")
+    out = cp.empty(n, dtype=cp.float32)
+    if n:
+        get_kernel("tree_predict.cu", "tree_predict")(
+            ((n + THREADS - 1) // THREADS,), (THREADS,),
+            (X, _i32(n), _i32(f), trees.roots, _i32(trees.roots.size), trees.feature, trees.threshold,
+             trees.left, trees.right, trees.value, trees.init, out))
+    return out
