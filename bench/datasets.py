@@ -22,6 +22,10 @@ import numpy as np
 from bench import paths
 
 SIFT_URL = "ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz"
+# exact sizes, so a truncated download / restored copy is detected and fetched again
+SIFT_BYTES = {"sift.tar.gz": 168_280_445, "sift_base.fvecs": 516_000_000,
+              "sift_query.fvecs": 5_160_000, "sift_groundtruth.ivecs": 4_040_000}
+SIFT_SHAPES = {"base.npy": (1_000_000, 128), "query.npy": (10_000, 128), "gt.npy": (10_000, 100)}
 GLOVE_URL = "http://ann-benchmarks.com/glove-100-angular.hdf5"
 
 
@@ -80,8 +84,20 @@ def write_ivecs(path, x) -> None:
 
 
 # ---------------------------------------------------------------- SIFT1M
+def _size_ok(p: Path | None) -> bool:
+    return p is not None and p.is_file() and (p.name not in SIFT_BYTES or p.stat().st_size == SIFT_BYTES[p.name])
+
+
+def _npy_ok(p: Path) -> bool:
+    try:
+        shape = np.load(p, mmap_mode="r").shape  # reads the header only; fails if the file is short
+    except (ValueError, OSError):
+        return False
+    return SIFT_SHAPES.get(p.name, shape) == shape
+
+
 def _download(url: str, dest: Path) -> Path:
-    if dest.is_file():
+    if _size_ok(dest):
         return dest
     print(f"Downloading {url} -> {dest} ...", flush=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
@@ -113,12 +129,14 @@ def load_sift1m() -> Dataset:
     cache = paths.data_dir() / "sift1m"
     npys = [cache / f for f in ("base.npy", "query.npy", "gt.npy")]
     if all(p.is_file() for p in npys):
-        xb, xq, gt = (np.load(p) for p in npys)
-        return Dataset("sift1m", xb, xq, gt)
+        if all(_npy_ok(p) for p in npys):
+            xb, xq, gt = (np.load(p) for p in npys)
+            return Dataset("sift1m", xb, xq, gt)
+        print("SIFT1M .npy cache is incomplete (truncated copy?): rebuilding it", flush=True)
 
     names = ("sift_base.fvecs", "sift_query.fvecs", "sift_groundtruth.ivecs")
     found = [paths.find_file(n) for n in names]
-    if not all(found):
+    if not all(_size_ok(f) for f in found):
         raw_dir = paths.data_dir() / "sift_raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
         try:
