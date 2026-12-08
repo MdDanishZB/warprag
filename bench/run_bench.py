@@ -506,6 +506,147 @@ def section_balance(ds, args, out: Path) -> None:
         print(f"    {cname:<7} " + " | ".join(parts))
 
 
+# ---------------------------------------------------------------- section: adaptive (Contribution C)
+ADAPTIVE_FIXED = (2, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64)
+ADAPTIVE_TAUS = tuple(np.round(np.geomspace(0.8, 3.0, 10), 3))
+ADAPTIVE_LAMS = tuple(float(f"{v:.3g}") for v in np.geomspace(1e-6, 1e-2, 15))
+ADAPTIVE_TARGETS = (0.90, 0.95, 0.98)
+
+
+def _adaptive_model(eng, ds, args, out: Path) -> dict:
+    """Load results/<ds>/adaptive_model.json, or train it on queries max_queries..end."""
+    from bench.adaptive_train import fit_gain, model_json, training_data
+    path = out / "adaptive_model.json"
+    if path.is_file() and not args.adaptive_retrain:
+        model = json.loads(path.read_text())
+        if model.get("p1") == eng.p1 and model.get("nlist") == eng.base.nlist:
+            print(f"  using {path}")
+            return model
+    nq = min(args.max_queries, ds.xq.shape[0])
+    if ds.xq.shape[0] <= nq:
+        raise RuntimeError(f"{ds.name}: no queries left after the first {nq} to train the policy on")
+    t0 = time.perf_counter()
+    X, Y = training_data(eng, ds.xq[nq:], ds.gt[nq:], args.k)
+    n_val = len(X) // 5
+    m = fit_gain(X[n_val:], Y[n_val:])
+    mae = float(np.abs(np.clip(m.predict(X[:n_val]), 0, 10) - Y[:n_val]).mean())
+    model = model_json(fit_gain(X, Y), eng, args.k,
+                       {"dataset": ds.name, "train_queries": int(ds.xq.shape[0] - nq), "val_mae": mae})
+    path.write_text(json.dumps(model))
+    print(f"  trained the gain model on {ds.xq.shape[0] - nq} queries ({len(X):,} (query, list) pairs) "
+          f"in {time.perf_counter() - t0:.0f}s; validation MAE {mae:.3f} neighbours/list -> {path}")
+    return model
+
+
+def section_adaptive(ds, args, out: Path) -> None:
+    """Contribution C: query-adaptive two-round IVF. Plain IVF (fixed nprobe, one round) vs the
+    two-round engine with a fixed budget, the no-ML ratio rule and the learned gain policy:
+    recall, work (lists / vectors scanned), throughput, batch-1 latency, per-stage overhead and
+    round-2 SM timelines (naive vs chunked)."""
+    from engine import ops
+    from engine.adaptive import AdaptiveIVF, Fixed, Gain, RatioRule
+    from engine.ivf import CudaIVF
+    from instrument.timeline import summary, to_frame
+
+    k, nq = args.k, min(args.max_queries, ds.xq.shape[0])
+    xq, gt = to_device(ds.xq[:nq]), ds.gt[:nq]
+    big = max(b for b in args.batches if b <= nq)
+    batches = sorted({16, big})
+    base = CudaIVF(nlist=args.nlist, mode="chunked", chunk=args.chunk)
+    t0 = time.perf_counter()
+    base.build(ds.xb)
+    eng = AdaptiveIVF(base, p1=args.adaptive_p1)
+    print(f"  index + list summaries: {time.perf_counter() - t0:.1f}s (nlist {args.nlist}, p1 {eng.p1}, "
+          f"P {eng.P}, chunk {args.chunk})")
+    gain = Gain(_adaptive_model(eng, ds, args, out), lam=ADAPTIVE_LAMS[0])
+    n_lat = min(args.latency_calls, 100)
+
+    points = ([("plain", m, base, m) for m in ADAPTIVE_FIXED if m <= eng.P]
+              + [("fixed", m, eng.with_policy(Fixed(m)), m) for m in ADAPTIVE_FIXED if eng.p1 <= m <= eng.P]
+              + [("ratio", t, eng.with_policy(RatioRule(t)), None) for t in ADAPTIVE_TAUS]
+              + [("gain", lam, eng.with_policy(gain.with_lam(lam)), None) for lam in ADAPTIVE_LAMS])
+    rows, hist = [], []
+    for policy, param, s, nprobe in points:
+        if policy == "plain":
+            s.set_nprobe(nprobe)
+            lists = np.full(nq, nprobe)
+            vectors = None
+        else:
+            w = s.work(xq, k)
+            lists, vectors = w["lists"], w["vectors"]
+        if vectors is None:  # plain IVF: the nprobe nearest lists
+            import cupy as cp
+            _, probes = base.probe(xq, nprobe, with_dist=True)
+            vectors = cp.asnumpy(cp.asarray(base.list_sizes)[probes].sum(axis=1))
+        lat = measure_latency(s, xq, k, 1, n_calls=n_lat)
+        for b in batches:
+            r = measure_throughput(s, xq, gt, k, b, args.repeat)
+            rows.append({"method": "warprag-ivf-chunked" if policy == "plain" else s.name, "policy": policy,
+                         "param": param, "p1": np.nan if policy == "plain" else eng.p1,
+                         "avg_lists": float(np.mean(lists)), "avg_vectors": float(np.mean(vectors)),
+                         **r, **lat})
+        hist.append({"policy": policy, "param": param,
+                     **{f"lists_p{q}": float(np.percentile(lists, q)) for q in (10, 50, 90, 99)}})
+        print(f"  {policy:<6} {param!s:>9}  recall@10={rows[-1]['recall10']:.4f}  lists {np.mean(lists):5.1f}"
+              f"  vectors {np.mean(vectors):8,.0f}  qps(B={big})={rows[-1]['qps']:>10,.0f}"
+              f"  p50(B=1)={lat['lat_p50_ms']:.3f} ms", flush=True)
+    df = pd.DataFrame(rows)
+    _write(rows, out / "adaptive_sweep.csv")
+    _write(hist, out / "adaptive_lists.csv")
+
+    # the learned point closest to recall 0.95 (at the big batch) drives the detailed measurements
+    g = df[(df.policy == "gain") & (df.batch == big)]
+    lam95 = float(g.loc[(g.recall10 - 0.95).abs().idxmin(), "param"])
+    s95 = eng.with_policy(gain.with_lam(lam95))
+    w = s95.work(xq, k)
+    pd.DataFrame({"query": np.arange(nq), "lists": w["lists"], "vectors": w["vectors"]}).to_csv(
+        out / "adaptive_lists_per_query.csv", index=False)
+
+    # per-stage time (CUDA events), averaged over calls
+    prof = []
+    for b in (1, 16, big):
+        for name, s in (("gain", s95), ("fixed16", eng.with_policy(Fixed(16)))):
+            acc = []
+            for i in range(12):
+                st = (i * b) % max(1, nq - b + 1)
+                s.search(xq[st:st + b], k, profile=True)
+                if i >= 2:
+                    acc.append(s.last_profile)
+            prof.append({"policy": name, "batch": b, **pd.DataFrame(acc).mean().to_dict()})
+    _write(prof, out / "adaptive_profile.csv")
+
+    # round-2 SM timelines: the same per-query budgets, naive (one block per query x list) vs chunked
+    tb, val = min(args.timeline_batch, nq), []
+    for mode in ("naive", "chunked"):
+        s = eng.with_policy(gain.with_lam(lam95), round2=mode)
+        for _ in range(3):
+            s.search(xq[:tb], k, profile=True, instrument=True)
+        tl = to_frame(s.last_timeline)
+        tl = tl[tl["nvec"] > 0]  # empty (query, list) slots of the naive grid exit at once
+        tl.to_csv(out / f"timeline_adaptive_{mode}.csv", index=False)
+        sm = summary(tl, ops.sm_count())
+        val.append({"mode": mode, "batch": tb, "lam": lam95, "round2_ms": s.last_profile["round2_ms"],
+                    "round2_blocks": s.last_profile["round2_blocks"], **sm})
+        print(f"  round-2 timeline {mode:<8} batch={tb}: {s.last_profile['round2_blocks']} blocks, "
+              f"round 2 {s.last_profile['round2_ms']:.3f} ms, SM busy {100 * sm['sm_busy_frac']:.0f}%, "
+              f"tail {100 * sm['tail_frac']:.0f}%, max block work {sm['nvec_max_over_mean']:.1f}x mean")
+    _write(val, out / "adaptive_timeline.csv")
+
+    print(f"\n  best throughput reaching each recall (batch {big}) and work per query:")
+    for t in ADAPTIVE_TARGETS:
+        parts = []
+        for policy in ("plain", "fixed", "ratio", "gain"):
+            d = df[(df.policy == policy) & (df.batch == big) & (df.recall10 >= t)]
+            if len(d):
+                r = d.loc[d.qps.idxmax()]
+                parts.append(f"{policy} {r.qps:,.0f} q/s ({r.avg_vectors:,.0f} vec)")
+            else:
+                parts.append(f"{policy} -")
+        print(f"    recall >= {t:.2f}: " + " | ".join(parts))
+    del base, eng, points, s95
+    free_gpu_memory()
+
+
 # ---------------------------------------------------------------- section: latency (Phase 5)
 def _graph_latency(g, xq, n_calls: int, warmup: int = 10) -> dict:
     """Per-call latency of graph replay; new queries are copied in before each call, outside the timing."""
@@ -695,7 +836,8 @@ def section_scale(ds, args, out: Path) -> None:
 
 SECTIONS = {"baselines": section_baselines, "brute": section_brute, "fused": section_fused,
             "fused_tune": section_fused_tune, "ivf": section_ivf, "balance": section_balance,
-            "latency": section_latency, "transfer": section_transfer, "scale": section_scale}
+            "latency": section_latency, "transfer": section_transfer, "scale": section_scale,
+            "adaptive": section_adaptive}
 # `--sections all`: everything the report needs, in one run (fused also re-measures both two-step
 # variants; fused_tune and brute are earlier tuning / phase steps and are not repeated).
 ALL_SECTIONS = ["baselines", "fused", "ivf", "balance", "latency", "transfer", "scale"]
@@ -740,6 +882,8 @@ def parse_args(argv=None):
     ap.add_argument("--scale-sizes", default="1000000,5000000,10000000")
     ap.add_argument("--scale-nlist", type=int, default=4096)
     ap.add_argument("--scale-calls", type=int, default=50)
+    ap.add_argument("--adaptive-p1", type=int, default=2, help="round-1 lists of the adaptive IVF")
+    ap.add_argument("--adaptive-retrain", action="store_true", help="retrain the adaptive policy model")
     args = ap.parse_args(argv)
     args.batches = [int(b) for b in args.batches.split(",")]
     args.nprobes = [int(p) for p in args.nprobes.split(",")]
@@ -771,6 +915,15 @@ def main(argv=None) -> None:
     out = paths.results_dir(ds.name)
     meta = _meta(args, ds)
     meta["sections_run"] = {}
+    old = out / "meta.json"
+    if old.is_file() and set(args.sections) != set(ALL_SECTIONS):
+        # partial run: keep the record of the full run, add/replace only these sections
+        try:
+            prev = json.loads(old.read_text())
+            prev.setdefault("sections_run", {})
+            meta = prev
+        except (json.JSONDecodeError, OSError):
+            pass
     for sec in args.sections:
         print(f"\n== section: {sec} ==", flush=True)
         t0 = time.perf_counter()
@@ -785,11 +938,12 @@ def main(argv=None) -> None:
         free_gpu_memory()
         left_mb = _cupy_used_mb()
         meta["sections_run"][sec] = {"status": status, "minutes": round((time.perf_counter() - t0) / 60, 2),
-                                     "cupy_mb_still_used": left_mb}
+                                     "cupy_mb_still_used": left_mb,
+                                     "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         print(f"== section {sec}: {status} ({meta['sections_run'][sec]['minutes']} min, "
               f"CuPy memory still in use {left_mb:.0f} MB)", flush=True)
         (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
-    failed = [s for s, v in meta["sections_run"].items() if v["status"] != "ok"]
+    failed = [s for s in args.sections if meta["sections_run"][s]["status"] != "ok"]
     print(f"\nDone. {len(args.sections) - len(failed)}/{len(args.sections)} sections ok"
           + (f"; failed: {failed}" if failed else ""))
 

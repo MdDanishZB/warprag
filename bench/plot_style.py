@@ -12,7 +12,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-SLOTS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+SLOTS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948",
+         "#0e7490"]
 INK, INK_MUTED, GRID = "#1f1f1e", "#6b6a64", "#e4e3dd"
 
 METHOD_COLOR = {
@@ -27,6 +28,8 @@ METHOD_COLOR = {
     "faiss-flat-cpu": SLOTS[6],
     "faiss-ivf-cpu": SLOTS[6],
     "numpy-flat-cpu": SLOTS[7],
+    "warprag-ivf-adaptive": SLOTS[8],
+    "warprag-ivf-adaptive-naive": SLOTS[8],
 }
 
 

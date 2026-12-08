@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from bench import paths  # noqa: E402
@@ -222,12 +223,16 @@ def fig_balance_p99(res: Path):
 
 
 def _fig_timeline(res: Path, clustering: str):
+    files = {m: res / f"timeline_{clustering}_{m}.csv" for m in ("naive", "chunked")}
+    return _gantt_pair(files, f"SM timeline of the IVF scan kernel, {clustering} index (one bar = one block)")
+
+
+def _gantt_pair(files: dict, suptitle: str, label: str = "scan"):
     import matplotlib.pyplot as plt
 
     from bench.plot_style import style_axes
     from instrument.timeline import plot_gantt, summary
 
-    files = {m: res / f"timeline_{clustering}_{m}.csv" for m in ("naive", "chunked")}
     if not all(f.is_file() for f in files.values()):
         return None
     dfs = {m: pd.read_csv(f) for m, f in files.items()}
@@ -237,13 +242,12 @@ def _fig_timeline(res: Path, clustering: str):
         style_axes(ax)
         s = summary(d)
         plot_gantt(ax, d, method_style(MODE_METHOD[mode])["color"],
-                   f"{mode} scan: {s['blocks']} blocks, done at {s['span_us'] / 1e3:.2f} ms, "
+                   f"{mode} {label}: {s['blocks']} blocks, done at {s['span_us'] / 1e3:.2f} ms, "
                    f"SMs busy {100 * s['sm_busy_frac']:.0f}%, max block work {s['nvec_max_over_mean']:.1f}x mean")
         ax.set_ylabel("SM id", fontsize=9)
         ax.set_xlim(0, span * 1.02)
     axes[-1].set_xlabel("time since the first block started (µs)", fontsize=10)
-    fig.suptitle(f"SM timeline of the IVF scan kernel, {clustering} index (one bar = one block)",
-                 fontsize=11, x=0.01, ha="left")
+    fig.suptitle(suptitle, fontsize=11, x=0.01, ha="left")
     fig.tight_layout()
     return fig
 
@@ -326,6 +330,96 @@ def fig_scale(res: Path):
                   "database size (vectors, log)", "batch-1 latency, p50 (ms, log)")
 
 
+# ---------------------------------------------------------------- Contribution C: adaptive IVF
+ADAPTIVE_STYLE = {
+    "plain": ("warprag-ivf-chunked", "-", "o", "fixed nprobe (one round)"),
+    "fixed": ("warprag-ivf-chunked", ":", ".", "fixed budget, two rounds"),
+    "ratio": (None, "--", "^", "ratio rule (no ML), two rounds"),
+    "gain": ("warprag-ivf-adaptive", "-", "o", "learned per-query budget (ours)"),
+}
+
+
+def _adaptive(res: Path):
+    p = res / "adaptive_sweep.csv"
+    return pd.read_csv(p) if p.is_file() else None
+
+
+def _adaptive_plot(ax, d, x: str):
+    for policy, (method, ls, mk, label) in ADAPTIVE_STYLE.items():
+        g = d[d["policy"] == policy].sort_values(x)
+        if g.empty:
+            continue
+        color = method_style(method)["color"] if method else INK_MUTED
+        ax.plot(g[x], g["recall10"], linestyle=ls, marker=mk, color=color, lw=2, ms=5, label=label)
+
+
+def fig_adaptive_recall_cost(res: Path):
+    df = _adaptive(res)
+    if df is None:
+        return None
+    d = df[df["batch"] == df["batch"].max()]
+    fig, ax = new_figure()
+    _adaptive_plot(ax, d[d["policy"] != "fixed"], "avg_vectors")
+    ax.set_xscale("log")
+    ax.set_ylim(max(0.5, d["recall10"].min() - 0.02), 1.005)
+    return finish(fig, ax, "Work needed for each recall (left is better)",
+                  "vectors scanned per query (mean, log)", "recall@10")
+
+
+def _fig_adaptive_qps(res: Path, which: str):
+    df = _adaptive(res)
+    if df is None:
+        return None
+    batch = df["batch"].max() if which == "big" else df["batch"].min()
+    d = df[df["batch"] == batch]
+    fig, ax = new_figure()
+    for policy, (method, ls, mk, label) in ADAPTIVE_STYLE.items():
+        g = d[d["policy"] == policy].sort_values("recall10")
+        if not g.empty:
+            color = method_style(method)["color"] if method else INK_MUTED
+            ax.plot(g["recall10"], g["qps"], linestyle=ls, marker=mk, color=color, lw=2, ms=5, label=label)
+    ivf = _read(res, IVF_CSVS)
+    if ivf is not None and "nprobe" in ivf:
+        f = ivf[(ivf["method"] == "faiss-ivf-gpu") & (ivf["batch"] == batch)].sort_values("recall10")
+        if len(f):
+            ax.plot(f["recall10"], f["qps"], label="FAISS IVF (GPU)", **method_style("faiss-ivf-gpu"))
+    ax.set_yscale("log")
+    ax.set_xlim(max(0.5, d["recall10"].min() - 0.02), 1.0)
+    return finish(fig, ax, f"Recall vs throughput, batch {int(batch)} (up and right is better)",
+                  "recall@10", "queries per second (log)")
+
+
+def fig_adaptive_lists(res: Path):
+    p, df = res / "adaptive_lists_per_query.csv", _adaptive(res)
+    if not p.is_file() or df is None:
+        return None
+    q = pd.read_csv(p)
+    big = df[df["batch"] == df["batch"].max()]
+    g = big[big["policy"] == "gain"]
+    target = g.loc[(g["avg_lists"] - q["lists"].mean()).abs().idxmin(), "recall10"]
+    plain = big[(big["policy"] == "plain") & (big["recall10"] >= target)]
+    fig, ax = new_figure(7.0, 3.8)
+    bins = np.arange(0.5, q["lists"].max() + 1.5)
+    ax.hist(q["lists"], bins=bins, color=method_style("warprag-ivf-adaptive")["color"], alpha=0.85,
+            label=f"learned: mean {q['lists'].mean():.1f} lists")
+    if len(plain):
+        m = int(plain["param"].min())
+        ax.axvline(m, color=method_style("warprag-ivf-chunked")["color"], lw=2, ls="--",
+                   label=f"fixed nprobe for the same recall: {m}")
+    return finish(fig, ax, f"Lists scanned per query at recall {target:.3f}", "lists scanned", "queries")
+
+
+FIGURES_ADAPTIVE = {
+    "fig_adaptive_recall_cost.png": fig_adaptive_recall_cost,
+    "fig_adaptive_recall_qps.png": lambda res: _fig_adaptive_qps(res, "big"),
+    "fig_adaptive_recall_qps_b16.png": lambda res: _fig_adaptive_qps(res, "small"),
+    "fig_adaptive_lists.png": fig_adaptive_lists,
+    "fig_timeline_adaptive.png": lambda res: _gantt_pair(
+        {m: res / f"timeline_adaptive_{m}.csv" for m in ("naive", "chunked")},
+        "Round 2 of the adaptive search: per-query budgets differ (one bar = one block)", "round 2"),
+}
+
+
 def make_tables(res: Path, out: Path | None = None) -> list[Path]:
     """Markdown tables for the report: build time and GPU memory per index."""
     out = out or res
@@ -363,6 +457,7 @@ FIGURES = {
     "fig_chunk_sweep.png": fig_chunk_sweep,
     "fig_latency.png": fig_latency,
     "fig_scale.png": fig_scale,
+    **FIGURES_ADAPTIVE,
 }
 
 
