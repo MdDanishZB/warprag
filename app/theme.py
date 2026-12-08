@@ -1,0 +1,200 @@
+"""Look of the WarpRAG Performance Lab: Gradio theme, CSS and small HTML building blocks.
+
+Light, high-contrast design (it is shown on a projector). Method colours come from
+bench/plot_style.py so a method has the same colour in every chart and card.
+"""
+from __future__ import annotations
+
+import html
+
+ACCENT = "#2a78d6"
+INK, MUTED, LINE, SURFACE = "#1f1f1e", "#6b6a64", "#e4e3dd", "#f7f7f4"
+GOOD, WARN = "#0f8a5f", "#c2410c"
+
+
+def theme():
+    import gradio as gr
+
+    return gr.themes.Base(
+        primary_hue=gr.themes.colors.blue,
+        neutral_hue=gr.themes.colors.stone,
+        font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui", "sans-serif"],
+        font_mono=[gr.themes.GoogleFont("JetBrains Mono"), "ui-monospace", "monospace"],
+        radius_size=gr.themes.sizes.radius_md,
+    ).set(
+        body_background_fill=SURFACE,
+        block_background_fill="#ffffff",
+        block_border_color=LINE,
+        block_shadow="0 1px 2px rgba(0,0,0,.04)",
+        button_primary_background_fill=ACCENT,
+        button_primary_background_fill_hover="#1f63b5",
+        button_primary_text_color="#ffffff",
+    )
+
+
+CSS = f"""
+.gradio-container {{ max-width: 1280px !important; width: 100% !important; margin: 0 auto !important; }}
+footer {{ display: none !important; }}
+
+/* header */
+.wr-header {{ display:flex; align-items:center; justify-content:space-between; gap:16px;
+  padding: 18px 22px; border-radius: 14px; color:#fff;
+  background: linear-gradient(120deg, #13294b 0%, #1d4f91 55%, {ACCENT} 100%); }}
+.wr-header h1 {{ margin:0; font-size: 28px; font-weight: 800; letter-spacing:-.02em; color:#fff; }}
+.wr-header p {{ margin:4px 0 0; opacity:.85; font-size:14px; color:#fff; }}
+.wr-badge {{ font-size: 13px; font-weight:600; padding:6px 12px; border-radius:999px; white-space:nowrap;
+  background: rgba(255,255,255,.14); border:1px solid rgba(255,255,255,.35); color:#fff; }}
+.wr-badge.live::before {{ content:"●"; color:#5eead4; margin-right:6px; }}
+.wr-badge.offline::before {{ content:"◌"; margin-right:6px; }}
+
+/* captions */
+.wr-caption {{ font-size: 15px; color:{INK}; margin: 2px 0 6px; line-height:1.5; }}
+.wr-caption b {{ color:{ACCENT}; }}
+.wr-takeaway {{ margin-top: 8px; padding: 10px 14px; border-left: 4px solid {GOOD}; background:#eefaf4;
+  border-radius: 6px; font-size: 15px; color:{INK}; }}
+.wr-takeaway::before {{ content:"Takeaway  "; font-weight:700; color:{GOOD}; }}
+.wr-note {{ font-size: 12.5px; color:{MUTED}; }}
+
+/* stat cards */
+.wr-cards {{ display:grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }}
+.wr-cards.three {{ grid-template-columns: repeat(3, 1fr); }}
+@media (max-width: 900px) {{ .wr-cards.three {{ grid-template-columns: 1fr; }} }}
+.wr-card {{ background:#fff; border:1px solid {LINE}; border-radius: 12px; padding: 14px 16px;
+  border-top: 4px solid var(--c, {ACCENT}); }}
+.wr-card .v {{ font-size: 34px; font-weight: 800; letter-spacing:-.02em; color: var(--c, {ACCENT});
+  line-height:1.1; }}
+.wr-card .v small {{ font-size: 15px; font-weight:600; color:{MUTED}; margin-left:3px; }}
+.wr-card .l {{ font-size: 14px; color:{INK}; margin-top: 6px; line-height:1.35; }}
+.wr-card .l b {{ color:{INK}; }}
+.wr-card .s {{ font-size: 11.5px; color:{MUTED}; margin-top: 8px; }}
+
+/* pipeline strip */
+.wr-pipe {{ display:flex; align-items:stretch; gap:0; margin: 6px 0; }}
+.wr-stage {{ flex:1; background:#fff; border:1px solid {LINE}; border-radius:12px; padding:12px 14px;
+  text-align:center; }}
+.wr-stage .n {{ font-size:13px; color:{MUTED}; text-transform:uppercase; letter-spacing:.06em; }}
+.wr-stage .t {{ font-size:24px; font-weight:800; color:{INK}; margin-top:4px; }}
+.wr-stage.hot {{ border:2px solid {ACCENT}; background:#eef5fd; }}
+.wr-stage.hot .t {{ color:{ACCENT}; }}
+.wr-arrow {{ align-self:center; padding: 0 8px; font-size: 22px; color:{MUTED}; }}
+
+/* passages */
+.wr-pass {{ background:#fff; border:1px solid {LINE}; border-radius:10px; padding:10px 14px; margin-bottom:8px; }}
+.wr-pass .h {{ display:flex; justify-content:space-between; gap:10px; font-weight:700; color:{INK}; font-size:14px; }}
+.wr-pass .b {{ font-size: 13.5px; color:#3b3a36; margin-top:6px; line-height:1.45; }}
+.wr-pass.miss {{ border-color:#f3b8a0; background:#fff6f2; }}
+.wr-pass.hit .mark {{ color:{GOOD}; }}
+.wr-pass.miss .mark {{ color:{WARN}; }}
+.wr-sim {{ height:6px; background:{LINE}; border-radius:3px; margin-top:8px; overflow:hidden; }}
+.wr-sim > div {{ height:100%; background:{ACCENT}; }}
+.wr-answer {{ background:#fff; border:1px solid {LINE}; border-left:4px solid {ACCENT}; border-radius:10px;
+  padding:14px 16px; font-size:17px; line-height:1.5; color:{INK}; }}
+.wr-answer .q {{ font-size:13px; color:{MUTED}; margin-bottom:6px; }}
+.wr-big {{ font-size: 15px; color:{INK}; }}
+.wr-big b {{ font-size: 26px; color:{ACCENT}; }}
+
+/* syllabus + step-through */
+.wr-units {{ display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }}
+.wr-unit {{ background:#fff; border:1px solid {LINE}; border-radius:12px; padding:12px 14px; }}
+.wr-unit .u {{ font-size:12px; font-weight:700; color:{ACCENT}; text-transform:uppercase; letter-spacing:.06em; }}
+.wr-unit .t {{ font-size:15px; font-weight:700; color:{INK}; margin:4px 0; }}
+.wr-unit .d {{ font-size:13px; color:#3b3a36; line-height:1.45; }}
+.wr-step {{ font-size:15px; line-height:1.55; color:{INK}; }}
+.wr-step h3 {{ margin: 0 0 6px; font-size:18px; }}
+.wr-guide li {{ margin: 3px 0; font-size:14.5px; }}
+"""
+
+
+# Always light (projectors, and our cards use dark text): Gradio follows the OS theme unless the
+# page is opened with ?__theme=light, so redirect once on load.
+FORCE_LIGHT_JS = """() => {
+  const u = new URL(window.location.href);
+  if (u.searchParams.get('__theme') !== 'light') {
+    u.searchParams.set('__theme', 'light');
+    window.location.replace(u.href);
+  }
+}"""
+
+
+def esc(s) -> str:
+    return html.escape(str(s))
+
+
+def header(mode_live: bool, detail: str) -> str:
+    cls, label = ("live", f"LIVE · {detail}") if mode_live else ("offline", f"OFFLINE replay · {detail}")
+    return (f'<div class="wr-header"><div><h1>WarpRAG Performance Lab</h1>'
+            f'<p>GPU vector search for retrieval-augmented generation, written from scratch in CUDA C++</p></div>'
+            f'<span class="wr-badge {cls}">{esc(label)}</span></div>')
+
+
+def caption(text: str) -> str:
+    """One-sentence 'what you're seeing' line. `text` may contain <b> for emphasis."""
+    return f'<div class="wr-caption">{text}</div>'
+
+
+def takeaway(text: str) -> str:
+    return f'<div class="wr-takeaway">{text}</div>'
+
+
+def note(text: str) -> str:
+    return f'<div class="wr-note">{text}</div>'
+
+
+def stat_card(value: str, label: str, source: str = "", color: str = ACCENT, unit: str = "") -> str:
+    u = f"<small>{esc(unit)}</small>" if unit else ""
+    s = f'<div class="s">{esc(source)}</div>' if source else ""
+    return (f'<div class="wr-card" style="--c:{color}"><div class="v">{esc(value)}{u}</div>'
+            f'<div class="l">{label}</div>{s}</div>')
+
+
+def cards(items: list[str], cols: int | None = None) -> str:
+    cls = "wr-cards three" if cols == 3 else "wr-cards"
+    return f'<div class="{cls}">' + "".join(items) + "</div>"
+
+
+def pipeline(stages: list[tuple[str, str]], hot: int | None = None) -> str:
+    """stages: [(name, time text)]; `hot` highlights one stage (the GPU search)."""
+    parts = []
+    for i, (name, t) in enumerate(stages):
+        if i:
+            parts.append('<div class="wr-arrow">→</div>')
+        cls = "wr-stage hot" if i == hot else "wr-stage"
+        parts.append(f'<div class="{cls}"><div class="n">{esc(name)}</div><div class="t">{esc(t)}</div></div>')
+    return '<div class="wr-pipe">' + "".join(parts) + "</div>"
+
+
+def fmt_ms(ms: float) -> str:
+    if ms is None:
+        return "–"
+    if ms < 1:
+        return f"{ms:.2f} ms"
+    if ms < 100:
+        return f"{ms:.1f} ms"
+    return f"{ms:,.0f} ms"
+
+
+def passages_html(passages: list[dict], exact_ids: set | None = None, show_rank: bool = True) -> str:
+    """Passage cards; with exact_ids, mark each one found (✓) or not in the exact top-k (✗)."""
+    if not passages:
+        return note("No passages.")
+    sims = [1.0 / (1.0 + max(p.get("distance", 0.0), 0.0)) for p in passages]
+    out = []
+    for i, (p, sim) in enumerate(zip(passages, sims), 1):
+        cls, mark = "wr-pass", ""
+        if exact_ids is not None:
+            hit = p.get("id") in exact_ids
+            cls += " hit" if hit else " miss"
+            mark = ('<span class="mark">✓ also in exact top-k</span>' if hit
+                    else '<span class="mark">✗ not in exact top-k</span>')
+        rank = f"[{i}] " if show_rank else ""
+        text = p.get("text", "")
+        text = text if len(text) <= 360 else text[:360].rsplit(" ", 1)[0] + " …"
+        out.append(f'<div class="{cls}"><div class="h"><span>{rank}{esc(p.get("title", ""))}</span>{mark}'
+                   f'<span class="wr-note">distance {p.get("distance", 0):.3f}</span></div>'
+                   f'<div class="b">{esc(text)}</div>'
+                   f'<div class="wr-sim"><div style="width:{100 * sim:.0f}%"></div></div></div>')
+    return "".join(out)
+
+
+def answer_html(question: str, answer: str) -> str:
+    return f'<div class="wr-answer"><div class="q">Q: {esc(question)}</div>{esc(answer)}</div>'
