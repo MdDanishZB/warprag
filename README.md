@@ -8,7 +8,7 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 - Phase 2 (Contribution A, fused distance + top-k): done, measured and tuned on Kaggle.
 - Phase 3 (GPU k-means, IVF build, naive IVF scan): done and verified on Kaggle.
 - Phase 4 (Contribution B, load-balanced chunked scan and SM timeline): done and measured on Kaggle. **Tier 1 complete.**
-- Phase 5 (full evaluation, CUDA Graphs, scale, transfer): written; next step is running it on Kaggle.
+- Phase 5 (full evaluation, CUDA Graphs, scale, transfer): done on a Kaggle T4; results in `results/sift1m/`, findings in [docs/phase5_findings.md](docs/phase5_findings.md).
 
 ## Layout
 

@@ -1,0 +1,33 @@
+kernel,K,num_regs,local_size_bytes,shared_size_bytes,max_threads_per_block
+topk_rows<1>,1.0,55,0,0,1024
+merge_partials<1>,1.0,25,0,0,1024
+fused_topk_q1<1>,1.0,52,0,33856,1024
+fused_topk_q8<1>,1.0,48,0,8320,1024
+"ivf_scan_naive<1, false>",1.0,52,0,16928,1024
+"ivf_scan_chunked<1, false>",1.0,52,0,16928,1024
+topk_rows<10>,10.0,42,0,0,1024
+merge_partials<10>,10.0,44,0,0,1024
+fused_topk_q1<10>,10.0,64,0,34432,1024
+fused_topk_q8<10>,10.0,60,0,8320,1024
+"ivf_scan_naive<10, false>",10.0,64,0,17216,1024
+"ivf_scan_chunked<10, false>",10.0,64,0,17216,1024
+topk_rows<16>,16.0,56,0,0,1024
+merge_partials<16>,16.0,54,0,0,1024
+fused_topk_q1<16>,16.0,64,0,34816,1024
+fused_topk_q8<16>,16.0,64,0,8320,1024
+"ivf_scan_naive<16, false>",16.0,72,0,17408,896
+"ivf_scan_chunked<16, false>",16.0,64,0,17408,1024
+topk_rows<32>,32.0,80,0,0,768
+merge_partials<32>,32.0,80,0,0,768
+fused_topk_q1<32>,32.0,96,0,35840,640
+fused_topk_q8<32>,32.0,95,0,8320,640
+"ivf_scan_naive<32, false>",32.0,96,0,17920,640
+"ivf_scan_chunked<32, false>",32.0,96,0,17920,640
+topk_rows<64>,64.0,147,0,0,384
+merge_partials<64>,64.0,147,0,0,384
+fused_topk_q1<64>,64.0,168,0,37888,384
+fused_topk_q8<64>,64.0,165,0,8320,384
+"ivf_scan_naive<64, false>",64.0,165,0,18944,384
+"ivf_scan_chunked<64, false>",64.0,165,0,18944,384
+l2_dist_tiled,,38,0,2176,1024
+row_norms,,44,0,0,1024

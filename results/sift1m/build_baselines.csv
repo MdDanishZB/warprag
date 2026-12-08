@@ -1,0 +1,7 @@
+method,device,build_s,gpu_mem_mb,nlist
+torch-flat-gpu,cuda,0.13973318699999027,1016.0,
+faiss-flat-gpu,cuda,0.2748704240000279,2038.0,
+numpy-flat-cpu,cpu,0.04716606699997783,0.0,
+faiss-flat-cpu,cpu,0.435332260999985,0.0,
+faiss-ivf-gpu,cuda,1.6013879790000374,818.0,1024.0
+faiss-ivf-cpu,cpu,31.565899426999977,0.0,1024.0

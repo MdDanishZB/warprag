@@ -1,0 +1,4 @@
+method,device,build_s,gpu_mem_mb
+warprag-fused,cuda,0.4358312039998964,494.0
+warprag-twostep,cuda,0.41193216600004234,494.0
+warprag-twostep-cublas,cuda,0.4049468279999928,494.0

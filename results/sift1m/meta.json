@@ -1,0 +1,84 @@
+{
+  "timestamp": "2026-12-08T05:28:42+00:00",
+  "platform": "kaggle",
+  "dataset": "Dataset(sift1m: base (1000000, 128), queries (10000, 128), gt (10000, 100), metric=l2)",
+  "args": {
+    "dataset": "sift1m",
+    "sections": [
+      "baselines",
+      "fused",
+      "ivf",
+      "balance",
+      "latency",
+      "transfer",
+      "scale"
+    ],
+    "quick": false,
+    "k": 10,
+    "batches": [
+      1,
+      16,
+      256,
+      4096
+    ],
+    "max_queries": 4096,
+    "cpu_queries": 100,
+    "repeat": 5,
+    "nlist": 1024,
+    "nprobes": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "no_cpu": false,
+    "chunk": 512,
+    "balance_nprobe": 16,
+    "timeline_batch": 64,
+    "latency_calls": 300,
+    "scale_sizes": [
+      1000000,
+      5000000,
+      10000000
+    ],
+    "scale_nlist": 4096,
+    "scale_calls": 50
+  },
+  "torch": "2.11.0+cu130",
+  "gpu": "Tesla T4",
+  "cupy": "14.0.1",
+  "faiss": "1.14.1",
+  "sections_run": {
+    "baselines": {
+      "status": "ok",
+      "minutes": 7.04
+    },
+    "fused": {
+      "status": "ok",
+      "minutes": 7.82
+    },
+    "ivf": {
+      "status": "ok",
+      "minutes": 0.81
+    },
+    "balance": {
+      "status": "ok",
+      "minutes": 1.83
+    },
+    "latency": {
+      "status": "ok",
+      "minutes": 0.24
+    },
+    "transfer": {
+      "status": "ok",
+      "minutes": 0.0
+    },
+    "scale": {
+      "status": "ok",
+      "minutes": 1.3
+    }
+  }
+}
