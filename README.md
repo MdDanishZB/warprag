@@ -9,6 +9,7 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 - Phase 3 (GPU k-means, IVF build, naive IVF scan): done and verified on Kaggle.
 - Phase 4 (Contribution B, load-balanced chunked scan and SM timeline): done and measured on Kaggle. **Tier 1 complete.**
 - Phase 5 (full evaluation, CUDA Graphs, scale, transfer): done on a Kaggle T4; results in `results/sift1m/`, findings in [docs/phase5_findings.md](docs/phase5_findings.md).
+- Phase 6 (WarpRAG Performance Lab dashboard): built and checked offline on the saved results; the live run and the `results/demo/` snapshot on a Kaggle T4 are next.
 
 ## Layout
 
@@ -36,9 +37,10 @@ warprag/
   baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
   bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style
   rag/          build_corpus, embed, generate, pipeline
-  app/          dashboard.py: Gradio WarpRAG Performance Lab
+  app/          dashboard.py (layout), theme, charts (Plotly), diagrams (SVG), results (saved CSVs),
+                live.py (LiveLab on the GPU + offline Replay), snapshot.py (records results/demo/)
   tests/        test_phase0_cpu.py (runs anywhere), test_phase0_gpu.py (Kaggle)
-  notebooks/    kaggle_runner.ipynb
+  notebooks/    kaggle_runner.ipynb, kaggle_full_run.ipynb, kaggle_dashboard_offline.ipynb (CPU only)
   results/      CSVs and figures, one folder per dataset
 ```
 
@@ -94,7 +96,7 @@ Data is cached in `/kaggle/working/data` (override with `WARPRAG_DATA`), results
 | FAISS-GPU Flat recall@10 ≥ 0.999 on SIFT1M | `run_bench` prints `[PASS] FAISS-GPU Flat recall@10 = ...` |
 | Baseline numbers saved | `results/sift1m/baselines.csv`, `build_baselines.csv` |
 | First plot from the benchmark CSV | `results/sift1m/fig_qps_vs_batch.png`, `fig_recall_qps.png` |
-| RAG app answers a question end to end | `python -m rag.pipeline "..."` or the dashboard's Chatbot tab |
+| RAG app answers a question end to end | `python -m rag.pipeline "..."` or the dashboard's Ask WarpRAG tab |
 
 ## Phase 1 checklist
 
@@ -286,6 +288,47 @@ cd /Users/mddanishzb/pagp-el/warprag && unzip -o ~/Downloads/warprag_results.zip
 - **What it doesn't remove:** kernel run time.
 - **Which engines can be captured:** the fused brute force and the naive IVF. The chunked IVF can't, because it reads its work-item count on the host, and capture fails with an error, as `test_graphs.py` checks.
 - **Memory safety:** memory allocated during capture comes from a private pool, so buffers the graph writes on replay are never handed to anything else.
+
+## Phase 6: WarpRAG Performance Lab
+
+A Gradio + Plotly dashboard that tells the project's story in presentation order. Every headline number is
+computed from the CSVs, so a re-run updates the whole dashboard.
+
+| Tab | What it shows |
+|---|---|
+| Overview | the 6 headline results as cards, and the RAG pipeline with ms per stage |
+| Ask WarpRAG | a question answered from Wikipedia; engine toggle; an Amdahl bar showing how small the search slice is; every engine on the same question |
+| Benchmark race | CPU vs PyTorch vs FAISS vs our kernels on the RAG corpus, bars streaming in as each engine finishes; the full SIFT1M charts below |
+| Inside the GPU | naive vs chunked SM timelines with a time-cursor slider and the idle tail shaded (saved SIFT1M or live on the corpus) |
+| Speed vs accuracy | one nprobe knob: recall gauge, exact vs IVF passages with ✓/✗, the answer, and the recall curve over 512 queries |
+| Scale | 1M / 5M / 10M: latency, throughput, build time, memory against the T4's 16 GB |
+| Under the hood | fused-kernel step-through, a load-balancing simulator fed with the real list sizes, the roofline, and the syllabus map |
+
+**Modes.**
+- **Live** (`python -m app.dashboard --share`, Kaggle T4): everything runs on the GPU. Add `--no-llm` if memory is tight.
+- **Offline** (`python -m app.dashboard --offline`): no GPU. It reads `results/sift1m/` and replays `results/demo/`.
+  Live mode also falls back to offline if the GPU or the corpus is missing.
+
+**On Kaggle (T4, interactive session).** After the setup and RAG corpus cells, run the Phase 6 cells of
+`kaggle_runner.ipynb`:
+1. Tests.
+2. `python -m app.snapshot` (~5-10 min). It writes `results/demo/`: validated questions, answers, both races, live SM timelines, the recall curve.
+3. The live dashboard.
+
+Download `results/demo/` and commit it, so the offline backup works anywhere.
+
+**Backup on presentation day.** `notebooks/kaggle_dashboard_offline.ipynb` runs offline mode on a CPU session
+(no GPU quota). Locally:
+
+```bash
+pip install gradio plotly && python -m app.dashboard --offline
+```
+
+Tests (no GPU; with pytest, or as a plain script):
+
+```bash
+python tests/test_dashboard_cpu.py
+```
 
 ## Benchmark protocol
 
