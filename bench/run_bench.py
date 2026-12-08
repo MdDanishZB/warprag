@@ -605,7 +605,8 @@ def section_adaptive(ds, args, out: Path) -> None:
     # per-stage time (CUDA events), averaged over calls
     prof = []
     for b in (1, 16, big):
-        for name, s in (("gain", s95), ("fixed16", eng.with_policy(Fixed(16)))):
+        for name, s in (("gain", s95), ("gain-unfused", eng.with_policy(gain.with_lam(lam95), fused=False)),
+                        ("fixed16", eng.with_policy(Fixed(16)))):
             acc = []
             for i in range(12):
                 st = (i * b) % max(1, nq - b + 1)
@@ -614,6 +615,10 @@ def section_adaptive(ds, args, out: Path) -> None:
                     acc.append(s.last_profile)
             prof.append({"policy": name, "batch": b, **pd.DataFrame(acc).mean().to_dict()})
     _write(prof, out / "adaptive_profile.csv")
+    pf = pd.DataFrame(prof).set_index(["policy", "batch"])
+    print("  policy stage (ms): " + " | ".join(
+        f"B={b}: fused {pf.loc[('gain', b), 'policy_ms']:.3f} vs unfused {pf.loc[('gain-unfused', b), 'policy_ms']:.3f}"
+        for b in (1, 16, big)))
 
     # round-2 SM timelines: the same per-query budgets, naive (one block per query x list) vs chunked
     tb, val = min(args.timeline_batch, nq), []

@@ -346,3 +346,30 @@ def tree_predict(X: cp.ndarray, trees: GpuTrees) -> cp.ndarray:
             (X, _i32(n), _i32(f), trees.roots, _i32(trees.roots.size), trees.feature, trees.threshold,
              trees.left, trees.right, trees.value, trees.init, out))
     return out
+
+
+def gain_policy(Q: cp.ndarray, dc: cp.ndarray, probes: cp.ndarray, p1: int, d1: cp.ndarray, dk: cp.ndarray,
+                qn: cp.ndarray, sizes: cp.ndarray, radius: cp.ndarray, subs: cp.ndarray, snorm: cp.ndarray,
+                n_sub: int, trees: GpuTrees, lam: float, debug: bool = False):
+    """Fused learned policy (kernels/adaptive_policy.cu), one block per query.
+    Returns m (nq,) int32 = lists each query scans in total; with debug=True also the features
+    (nq, P - p1, 26) and predicted gains (nq, P - p1) it used."""
+    nq, dim = Q.shape
+    P = probes.shape[1]
+    nc = P - p1
+    if not (0 < p1 < P <= 64):
+        raise ValueError("need 0 < p1 < P <= 64")
+    m = cp.empty(nq, dtype=cp.int32)
+    feats = cp.empty((nq, nc, 26) if debug else (1,), dtype=cp.float32)
+    gains = cp.empty((nq, nc) if debug else (1,), dtype=cp.float32)
+    if nq:
+        f32 = lambda a: cp.ascontiguousarray(a, dtype=cp.float32)  # noqa: E731
+        get_kernel("adaptive_policy.cu", "gain_policy")(
+            (nq,), (64,),
+            (f32(Q), _i32(dim), f32(dc), cp.ascontiguousarray(probes, dtype=cp.int32), _i32(P), _i32(p1),
+             f32(d1), f32(dk), f32(qn), cp.ascontiguousarray(sizes, dtype=cp.int32), f32(radius),
+             f32(subs), f32(snorm), _i32(n_sub),
+             trees.roots, _i32(trees.roots.size), trees.feature, trees.threshold, trees.left, trees.right,
+             trees.value, trees.init, np.float32(lam), m, _i32(int(debug)), feats, gains),
+            shared_mem=4 * dim)
+    return (m, feats, gains) if debug else m

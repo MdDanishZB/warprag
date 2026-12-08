@@ -19,6 +19,7 @@ of round-2 work items is one host sync, as in the chunked IVF.
 from __future__ import annotations
 
 import json
+from functools import cached_property
 from pathlib import Path
 
 import cupy as cp
@@ -85,6 +86,10 @@ class Gain:
     def __call__(self, ctx) -> cp.ndarray:
         if ctx.p1 != self.model["p1"]:
             raise ValueError(f"model trained with p1={self.model['p1']}, engine uses p1={ctx.p1}")
+        e = ctx.eng
+        if e.fused_policy:  # one kernel: features + trees + prefix scan (kernels/adaptive_policy.cu)
+            return ops.gain_policy(ctx.Q, ctx.dc, ctx.probes, ctx.p1, ctx.d1, ctx.dk, ctx.qn, e.sizes_gpu,
+                                   e.radius, e.subs, e.snorm, e.n_sub, self.trees, self.lam)
         X = ctx.pair_X()
         g = ops.tree_predict(X.reshape(-1, X.shape[2]), self.trees).reshape(ctx.nq, -1)
         g = cp.clip(g, 0, 10)
@@ -93,15 +98,30 @@ class Gain:
 
 # ------------------------------------------------------------------ per-query context
 class _Ctx:
-    """What a policy may look at after round 1 (all CuPy, true squared L2 distances)."""
+    """What a policy may look at after round 1 (all CuPy, true squared L2 distances).
+    Everything is computed on first use, so a cheap policy pays only for what it reads."""
 
     def __init__(self, eng, Q, qn, dc, probes, D1, I1, k):
         self.eng, self.Q, self.qn, self.dc, self.probes = eng, Q, qn, dc, probes
         self.nq, self.P, self.p1, self.k = Q.shape[0], probes.shape[1], eng.p1, k
-        self.d1 = cp.where(I1[:, 0] >= 0, D1[:, 0] + qn, cp.inf).astype(cp.float32)
-        self.dk = cp.where(I1[:, k - 1] >= 0, D1[:, k - 1] + qn, cp.inf).astype(cp.float32)
-        self.sizes_r = eng.sizes_gpu[probes]
-        self.nvec1 = self.sizes_r[:, :self.p1].sum(axis=1)
+        self._D1, self._I1 = D1, I1
+
+    @cached_property
+    def d1(self):
+        return cp.where(self._I1[:, 0] >= 0, self._D1[:, 0] + self.qn, cp.inf).astype(cp.float32)
+
+    @cached_property
+    def dk(self):
+        k = self.k
+        return cp.where(self._I1[:, k - 1] >= 0, self._D1[:, k - 1] + self.qn, cp.inf).astype(cp.float32)
+
+    @cached_property
+    def sizes_r(self):
+        return self.eng.sizes_gpu[self.probes]
+
+    @cached_property
+    def nvec1(self):
+        return self.sizes_r[:, :self.p1].sum(axis=1)
 
     def query_X(self):
         return features(cp, self.dc, self.d1, self.dk, self.nvec1, self.qn, self.p1)
@@ -128,6 +148,7 @@ class AdaptiveIVF:
             raise ValueError("round2 must be 'chunked' or 'naive'")
         self.base, self.policy, self.p1, self.p_max = base, policy or Fixed(16), int(p1), int(p_max)
         self.round2, self.n_sub, self.sub_iter = round2, int(n_sub), int(sub_iter)
+        self.fused_policy = True  # False: the learned policy runs as separate CuPy kernels (reference)
         self.name = "warprag-ivf-adaptive" + ("" if round2 == "chunked" else "-naive")
         self.last_m = None
         self.last_profile = {}
@@ -155,11 +176,13 @@ class AdaptiveIVF:
             self._summ = list_summaries(b, self.n_sub, self.sub_iter)
         self.radius, self.subs, self.snorm = self._summ
 
-    def with_policy(self, policy, round2: str | None = None) -> "AdaptiveIVF":
-        """Same index and list summaries, different policy (and/or round-2 mode)."""
+    def with_policy(self, policy, round2: str | None = None, fused: bool | None = None) -> "AdaptiveIVF":
+        """Same index and list summaries, different policy (and/or round-2 mode, fused policy kernel)."""
         e = object.__new__(AdaptiveIVF)
         e.__dict__.update(self.__dict__)
         e.policy = policy
+        if fused is not None:
+            e.fused_policy = bool(fused)
         if round2 is not None and round2 != self.round2:
             e.round2 = round2
             e.name = "warprag-ivf-adaptive" + ("" if round2 == "chunked" else "-naive")

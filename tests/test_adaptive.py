@@ -112,18 +112,59 @@ def test_tree_kernel_matches_numpy():
     assert np.allclose(gpu, tree_eval(trees, X), rtol=1e-5, atol=1e-5)
 
 
-def test_learned_policy_end_to_end(setup):
-    """Train a small gain model on this index; more lambda budget -> more recall, fewer lists than
-    the fixed nprobe with the same recall is not asserted (tiny data), only consistency."""
+@pytest.fixture(scope="module")
+def small_model(setup):
+    """A small gain model trained on this index (same base vectors, other queries)."""
     from bench.adaptive_train import fit_gain, model_json, training_data
-    from engine.adaptive import Gain
     ds, base, eng = setup
-    big = datasets.synthetic(40_000, dim=64, nq=1500, n_clusters=64, seed=5)  # same base, more queries
+    big = datasets.synthetic(40_000, dim=64, nq=1500, n_clusters=64, seed=5)
     assert np.array_equal(big.xb, ds.xb)
     X, Y = training_data(eng, big.xq[300:], big.gt[300:], K)
     assert X.shape == ((1500 - 300) * (eng.P - eng.p1), 26) and Y.min() >= 0 and Y.max() <= K
-    model = model_json(fit_gain(X, Y, max_iter=30), eng, K)
-    g = Gain(model, lam=1e-3)
+    return model_json(fit_gain(X, Y, max_iter=30), eng, K)
+
+
+@pytest.mark.parametrize("lam", [1e-5, 3e-4, 1e-2])
+def test_fused_policy_matches_cupy_path(setup, small_model, lam):
+    """The fused kernel computes the same features, gains and per-query budgets as the CuPy path."""
+    import cupy as cp
+    from engine import ops
+    from engine.adaptive import Gain
+    ds, base, eng = setup
+    g = Gain(small_model, lam=lam)
+    ctx = eng.context(ds.xq, K)
+    m, feats, gains = ops.gain_policy(ctx.Q, ctx.dc, ctx.probes, ctx.p1, ctx.d1, ctx.dk, ctx.qn,
+                                      eng.sizes_gpu, eng.radius, eng.subs, eng.snorm, eng.n_sub, g.trees, lam,
+                                      debug=True)
+    ref_X = cp.asnumpy(ctx.pair_X())
+    assert np.allclose(cp.asnumpy(feats), ref_X, rtol=1e-3, atol=1e-3)
+    ref_g = np.clip(cp.asnumpy(ops.tree_predict(ctx.pair_X().reshape(-1, 26), g.trees)), 0, 10)
+    assert np.isclose(cp.asnumpy(gains).ravel(), ref_g, atol=1e-4).mean() > 0.995
+    unfused = eng.with_policy(g, fused=False)
+    m_ref = cp.asnumpy(g(unfused.context(ds.xq, K)))
+    assert (cp.asnumpy(m) == m_ref).mean() > 0.99  # rare float ties / threshold flips only
+
+
+def test_fused_and_unfused_search_agree(setup, small_model):
+    import cupy as cp
+    from engine.adaptive import Gain
+    ds, base, eng = setup
+    g = Gain(small_model, lam=3e-4)
+    a = eng.with_policy(g, fused=True)
+    b = eng.with_policy(g, fused=False)
+    Da, Ia = a.search(ds.xq, K)
+    ma = cp.asnumpy(a.last_m)
+    Db, Ib = b.search(ds.xq, K)
+    same = ma == cp.asnumpy(b.last_m)
+    assert same.mean() > 0.99
+    assert np.allclose(cp.asnumpy(Da)[same], cp.asnumpy(Db)[same], rtol=1e-4, atol=1e-3)
+
+
+def test_learned_policy_end_to_end(setup, small_model):
+    """More lambda budget -> more work and no less recall; budgets stay within [p1, P]."""
+    from engine.adaptive import Gain
+    ds, base, eng = setup
+    g = Gain(small_model, lam=1e-3)
     work_lo = eng.with_policy(g.with_lam(1e-2)).work(ds.xq, K)
     work_hi = eng.with_policy(g.with_lam(1e-5)).work(ds.xq, K)
     assert work_hi["vectors"].mean() >= work_lo["vectors"].mean()
