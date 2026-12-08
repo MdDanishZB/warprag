@@ -25,6 +25,7 @@ PRETTY = {
     "warprag-ivf": "WarpRAG IVF",
     "warprag-ivf-naive": "WarpRAG IVF",
     "warprag-ivf-chunked": "WarpRAG IVF (chunked)",
+    "warprag-ivf-adaptive": "WarpRAG adaptive IVF (learned)",
     "warprag-ivf-naive+graph": "WarpRAG IVF + CUDA Graph",
     "warprag-fused+graph": "WarpRAG fused + CUDA Graph",
     "torch-flat-gpu": "PyTorch (GPU)",
@@ -522,3 +523,118 @@ def _memory_bars(d: pd.DataFrame, title: str) -> go.Figure:
     fig.update_yaxes(title="GB on the GPU", range=[0, 17.5])
     fig.update_layout(barmode="group", bargap=0.35, legend=dict(x=0.01, y=0.92))
     return style(fig, title, 430)
+
+
+# ---------------------------------------------------------------- Contribution C: adaptive IVF
+ADAPTIVE_LINES = {  # policy -> (legend name, colour method, dash, marker)
+    "plain": ("fixed nprobe (normal IVF)", "warprag-ivf-chunked", "solid", "circle"),
+    "fixed": ("fixed budget, two rounds", "warprag-ivf-chunked", "dot", "circle-open"),
+    "ratio": ("distance-ratio rule (no ML)", None, "dash", "triangle-up"),
+    "gain": ("learned per-query budget (ours)", "warprag-ivf-adaptive", "solid", "circle"),
+}
+STAGES = [("coarse_ms", "find candidate lists"), ("round1_ms", "round 1: 2 lists"),
+          ("policy_ms", "model decides the budget"), ("round2_ms", "round 2: the rest"), ("merge_ms", "merge")]
+STAGE_COLORS = ["#9db8d9", "#5b8fc7", "#c2410c", "#0e7490", "#b9b8b0"]
+
+
+def _param_text(policy: str, p) -> str:
+    return {"plain": f"nprobe {p:g}", "fixed": f"{p:g} lists", "ratio": f"τ {p:.3g}", "gain": f"λ {p:.2g}"}[policy]
+
+
+def adaptive_recall_qps(a, batch: int, highlight: float | None = None, band=None) -> go.Figure:
+    """Recall vs throughput for every policy (+ FAISS), optional highlighted λ and winning recall band."""
+    fig = go.Figure()
+    if band:
+        fig.add_vrect(x0=band[0], x1=band[1], fillcolor=GOOD, opacity=0.07, line_width=0,
+                      annotation_text="learned policy fastest", annotation_position="top left",
+                      annotation_font=dict(size=11, color=GOOD))
+    for pol, (name, meth, dsh, mk) in ADAPTIVE_LINES.items():
+        g = a.at(batch, pol)
+        if g.empty:
+            continue
+        col = color(meth) if meth else MUTED
+        fig.add_scatter(x=g["recall10"], y=g["qps"], name=name, mode="lines+markers",
+                        line=dict(color=col, width=3.5 if pol == "gain" else 2, dash=dsh),
+                        marker=dict(symbol=mk, size=8 if pol == "gain" else 6),
+                        customdata=np.c_[[_param_text(pol, p) for p in g["param"]], g["avg_lists"], g["avg_vectors"]],
+                        hovertemplate=f"<b>{name}</b><br>%{{customdata[0]}}<br>recall@10 %{{x:.3f}}<br>"
+                                      "%{y:,.0f} queries/s<br>%{customdata[1]:.1f} lists, %{customdata[2]:,.0f} vectors"
+                                      " per query<extra></extra>")
+    if a.faiss is not None:
+        f = a.faiss[a.faiss["batch"] == batch].sort_values("recall10")
+        if len(f):
+            fig.add_scatter(x=f["recall10"], y=f["qps"], name="FAISS IVF (GPU)", mode="lines+markers",
+                            line=dict(color=color("faiss-ivf-gpu"), width=2), marker=dict(symbol="square", size=8),
+                            customdata=f["nprobe"], hovertemplate="<b>FAISS IVF</b><br>nprobe %{customdata:.0f}<br>"
+                            "recall@10 %{x:.3f}<br>%{y:,.0f} queries/s<extra></extra>")
+    if highlight is not None:
+        g = a.at(batch, "gain")
+        r = g.loc[(g["param"] - highlight).abs().idxmin()]
+        fig.add_scatter(x=[r["recall10"]], y=[r["qps"]], mode="markers", name="selected λ", showlegend=False,
+                        marker=dict(size=20, color="rgba(0,0,0,0)", line=dict(color=INK, width=2.5)),
+                        hoverinfo="skip")
+    lo = max(0.5, a.sweep["recall10"].min() - 0.02)
+    fig.update_xaxes(title="recall@10 (share of the true 10 nearest neighbours found)", range=[lo, 1.0])
+    fig.update_yaxes(title="queries per second", **log_axis(None, a.sweep.loc[a.sweep["batch"] == batch, "qps"]))
+    fig.update_layout(legend=dict(x=0.01, y=0.02, yanchor="bottom"))
+    return style(fig, f"Speed vs accuracy, batches of {batch:,} queries (up and right is better)", 480)
+
+
+def adaptive_recall_cost(a) -> go.Figure:
+    """Recall vs vectors scanned per query: the work each policy needs (left is better)."""
+    fig = go.Figure()
+    d = a.sweep[a.sweep["batch"] == a.big]
+    for pol in ("plain", "ratio", "gain"):
+        name, meth, dsh, mk = ADAPTIVE_LINES[pol]
+        g = d[d["policy"] == pol].sort_values("avg_vectors")
+        fig.add_scatter(x=g["avg_vectors"], y=g["recall10"], name=name, mode="lines+markers",
+                        line=dict(color=color(meth) if meth else MUTED, width=3.5 if pol == "gain" else 2, dash=dsh),
+                        marker=dict(symbol=mk, size=7),
+                        hovertemplate=f"<b>{name}</b><br>%{{x:,.0f}} vectors per query<br>recall@10 %{{y:.3f}}"
+                                      "<extra></extra>")
+    fig.update_xaxes(title="vectors scanned per query (mean)", **log_axis(None, d["avg_vectors"]))
+    fig.update_yaxes(title="recall@10", range=[max(0.5, d["recall10"].min() - 0.02), 1.0])
+    fig.update_layout(legend=dict(x=0.99, xanchor="right", y=0.02, yanchor="bottom"))
+    return style(fig, "Work needed for each recall (left is better)", 420)
+
+
+def adaptive_lists_hist(a, plain_nprobe: int | None = None, recall: float | None = None) -> go.Figure:
+    """How many lists each test query got from the learned policy, vs the one fixed nprobe for the same recall."""
+    q = a.per_query
+    if q is None:
+        return empty("adaptive_lists_per_query.csv missing")
+    fig = go.Figure()
+    fig.add_histogram(x=q["lists"], xbins=dict(start=0.5, end=q["lists"].max() + 0.5, size=1),
+                      marker=dict(color=color("warprag-ivf-adaptive"), line=dict(width=0)), opacity=0.9,
+                      name=f"learned: mean {q['lists'].mean():.1f} lists",
+                      hovertemplate="%{x} lists: %{y} queries<extra></extra>")
+    if plain_nprobe:
+        fig.add_vline(x=plain_nprobe, line=dict(color=color("warprag-ivf-chunked"), width=3, dash="dash"),
+                      annotation_text=f"normal IVF: every query scans {plain_nprobe}",
+                      annotation_position="top right", annotation_font=dict(size=12, color=INK))
+    fig.update_xaxes(title="lists scanned for one query")
+    fig.update_yaxes(title="test queries")
+    t = f" (recall {recall:.3f})" if recall else ""
+    fig.update_layout(legend=dict(x=0.99, xanchor="right", y=0.7), bargap=0.05)
+    return style(fig, f"Lists per question chosen by the model{t}", 380)
+
+
+def adaptive_stages(profile: pd.DataFrame) -> go.Figure:
+    """Where the time goes, per batch size: one stacked bar per engine variant."""
+    names = {"fixed16": "two rounds, fixed 16 lists", "gain-unfused": "learned (model in CuPy)",
+             "gain": "learned (fused policy kernel)"}
+    batches = sorted(profile["batch"].unique())
+    fig = make_subplots(rows=1, cols=len(batches), subplot_titles=[f"batch {b:,}" for b in batches],
+                        horizontal_spacing=0.09)
+    for j, b in enumerate(batches, start=1):
+        d = profile[profile["batch"] == b].set_index("policy").reindex([p for p in names if p in set(profile["policy"])])
+        for (col, label), c in zip(STAGES, STAGE_COLORS):
+            fig.add_bar(y=[names[p] for p in d.index], x=d[col], orientation="h", name=label, marker_color=c,
+                        legendgroup=label, showlegend=j == 1,
+                        hovertemplate=f"{label}: %{{x:.2f}} ms<extra>%{{y}}</extra>", row=1, col=j)
+        fig.update_xaxes(title="ms per call", row=1, col=j)
+        fig.update_yaxes(showticklabels=j == 1, autorange="reversed", row=1, col=j)
+    fig.update_layout(barmode="stack", legend=dict(orientation="h", y=-0.28, x=0))
+    for an in fig.layout.annotations:
+        an.update(font=dict(size=13, color=INK))
+    return style(fig, "Where the time goes in one search call", 360)

@@ -4,8 +4,8 @@
     python -m app.dashboard --share --no-llm   # live, retrieval only (saves GPU memory)
     python -m app.dashboard --offline          # no GPU: saved results + results/demo snapshot
 
-Seven tabs in presentation order: Overview, Ask WarpRAG, Benchmark race, Inside the GPU,
-Speed vs accuracy, Scale, Under the hood. Every chart can be drawn from saved files, so the
+Eight tabs in presentation order: Overview, Ask WarpRAG, Benchmark race, Inside the GPU,
+Speed vs accuracy, Adaptive IVF (Contribution C), Scale, Under the hood. Every chart can be drawn from saved files, so the
 offline mode is a complete backup for presentation day.
 """
 from __future__ import annotations
@@ -23,7 +23,8 @@ import numpy as np  # noqa: E402
 from app import charts as C  # noqa: E402
 from app import diagrams as G  # noqa: E402
 from app import theme as T  # noqa: E402
-from app.results import Saved, expected_index_gb  # noqa: E402
+from app.results import (ADAPTIVE_DATASETS, Saved, adaptive_headline, expected_index_gb,  # noqa: E402
+                         load_adaptive, matched_recall)
 
 NPROBE_CHOICES = ["1", "2", "4", "8", "16", "32", "64"]
 
@@ -33,7 +34,7 @@ def _pct(x: float) -> str:
 
 
 # ---------------------------------------------------------------- tab 0: overview
-def overview_cards(h: dict) -> str:
+def overview_cards(h: dict, ah: dict | None = None) -> str:
     items = []
     if "fused_speedup_b1" in h:
         items.append(T.stat_card(f"{h['fused_speedup_b1']:.2f}×", "faster single-query exact search: our <b>fused "
@@ -61,6 +62,11 @@ def overview_cards(h: dict) -> str:
         items.append(T.stat_card(f"{h['scale_gap']:.0f}×", f"faster with IVF than exact search at "
                                  f"{h['scale_n'] / 1e6:.0f}M vectors — the gap grows with the data",
                                  "synthetic 128-d · batch 1", T.ACCENT))
+    if ah and "speedup" in ah:
+        items.append(T.stat_card(f"+{_pct(ah['speedup'] - 1)}", f"more queries/s at the same recall "
+                                 f"({ah['gain_recall']:.2f}): a <b>learned model gives each question its own nprobe</b>",
+                                 f"{ah['label'].split(' (')[0]} · batch {ah['batch']:,}",
+                                 C.color("warprag-ivf-adaptive")))
     return T.cards(items, cols=3) if items else T.note("No saved results found in results/sift1m.")
 
 
@@ -79,9 +85,98 @@ GUIDE = """<ol class="wr-guide">
 <li><b>Benchmark race</b>: CPU vs PyTorch vs FAISS vs our CUDA kernels on the same data, live.</li>
 <li><b>Inside the GPU</b>: which SM ran which block, and when: why load balancing matters.</li>
 <li><b>Speed vs accuracy</b>: turn one knob (nprobe) and see recall, time and the answer change.</li>
+<li><b>Adaptive IVF</b>: a small learned model decides, per question, how many groups are worth searching.</li>
 <li><b>Scale</b>: 1M → 10M vectors.</li>
 <li><b>Under the hood</b>: how the kernels work, step by step, and which syllabus unit each uses.</li>
 </ol>"""
+
+
+# ---------------------------------------------------------------- tab 5: adaptive IVF (Contribution C)
+ENGINE_NAMES = {"plain": "Normal IVF (fixed nprobe)", "fixed": "Two rounds, fixed budget",
+                "ratio": "Distance-ratio rule (no ML)", "gain": "Learned budget (ours)", "faiss": "FAISS IVF (GPU)"}
+
+
+def adaptive_cards(h: dict) -> str:
+    if "speedup" not in h:
+        return T.note("No adaptive results for this dataset.")
+    t, items = h["target"], []
+    items.append(T.stat_card(f"+{_pct(h['speedup'] - 1)}", f"queries/s vs normal IVF at the same recall "
+                             f"({h['gain_recall']:.3f})", f"{h['gain_qps']:,.0f} vs {h['plain_qps']:,.0f} q/s · batch "
+                             f"{h['batch']:,} · normal IVF interpolated between nprobe values",
+                             C.color("warprag-ivf-adaptive")))
+    items.append(T.stat_card(f"−{_pct(h['vec_saving'])}", "vectors scanned per query for that recall",
+                             f"{h['gain_lists']:.1f} lists on average vs {h['plain_lists']:.1f}",
+                             C.color("warprag-ivf-chunked")))
+    if "vs_faiss" in h:
+        items.append(T.stat_card(f"{h['vs_faiss']:.2f}×", f"FAISS IVF's throughput at the same recall "
+                                 f"({h['gain_recall']:.3f})", "FAISS interpolated between its nprobe values",
+                                 C.color("faiss-ivf-gpu")))
+    if "band" in h:
+        lo, hi = h["band"]
+        items.append(T.stat_card(f"{lo:.2f}–{hi:.2f}", "recall range where the learned budget is the fastest "
+                                 "engine", "below: the 2-round overhead wins; above: nearly every list is needed",
+                                 T.GOOD))
+    if "policy_ms_b1" in h:
+        items.append(T.stat_card(f"+{h['policy_ms_b1']:.2f}", "per call for the model at batch 1 (fused "
+                                 f"kernel; {h.get('policy_ms_b1_unfused', 0):.1f} ms in CuPy): single queries "
+                                 "get slower", f"p50 {h.get('p50_b1_gain', 0):.2f} vs {h.get('p50_b1_plain', 0):.2f} ms",
+                                 T.WARN, "ms"))
+    return T.cards(items)
+
+
+def adaptive_table(a) -> str:
+    m = matched_recall(a)
+    if m.empty:
+        return ""
+    targets = sorted(m["target"].unique())
+    head = "".join(f"<th>recall ≥ {t:.2f}</th>" for t in targets)
+    rows = []
+    for eng in ("plain", "fixed", "ratio", "gain", "faiss"):
+        cells = []
+        for t in targets:
+            r = m[(m["target"] == t) & (m["engine"] == eng)]
+            best = m[m["target"] == t]["qps"].max()
+            if r.empty:
+                cells.append("<td>–</td>")
+                continue
+            r = r.iloc[0]
+            work = f"{r['avg_vectors']:,.0f} vec" if r["avg_vectors"] == r["avg_vectors"] else f"nprobe {r['param']:.0f}"
+            cls = ' class="best"' if r["qps"] == best else ""
+            cells.append(f"<td{cls}>{r['qps']:,.0f} q/s<br><small>{work} · recall {r['recall10']:.3f}</small></td>")
+        rows.append(f"<tr><td>{ENGINE_NAMES[eng]}</td>{''.join(cells)}</tr>")
+    return (f'<table class="wr-table"><tr><th>fastest setting reaching the recall (batch {a.big:,})</th>{head}</tr>'
+            + "".join(rows) + "</table>")
+
+
+def adaptive_lams(a) -> list[float]:
+    """λ values of the sweep, largest first: effort 1 = cheapest (fewest lists)."""
+    return sorted(a.at(a.big, "gain")["param"].unique(), reverse=True)
+
+
+def adaptive_knob(a, batch: int, effort: int) -> tuple[float, str]:
+    lams = adaptive_lams(a)
+    lam = lams[min(max(int(effort), 1), len(lams)) - 1]
+    g = a.at(batch, "gain")
+    r = g.loc[(g["param"] - lam).abs().idxmin()]
+    spread = ""
+    if a.lists is not None:
+        ls = a.lists[a.lists["policy"] == "gain"]
+        if len(ls):
+            q = ls.loc[(ls["param"] - lam).abs().idxmin()]
+            if q["lists_p90"] > q["lists_p10"]:
+                spread = f" (10% of questions get ≤ {q['lists_p10']:.0f}, 10% get ≥ {q['lists_p90']:.0f})"
+    plain = a.at(batch, "plain")
+    reach = plain[plain["recall10"] >= r["recall10"]]
+    cmp_ = ""
+    if len(reach):
+        p = reach.loc[reach["qps"].idxmax()]
+        cmp_ = (f"<br>Normal IVF needs <b>nprobe {p['param']:.0f}</b> for this recall: "
+                f"<b>{p['qps']:,.0f}</b> q/s, {p['avg_vectors']:,.0f} vectors per question.")
+    else:
+        cmp_ = "<br>Normal IVF cannot reach this recall with 64 lists."
+    return lam, (f'<div class="wr-big">λ = {lam:.2g} → recall <b>{r["recall10"]:.3f}</b> · '
+                 f'<b>{r["avg_lists"]:.1f}</b> lists per question on average{spread} · '
+                 f'<b>{r["qps"]:,.0f}</b> q/s · {r["avg_vectors"]:,.0f} vectors per question{cmp_}</div>')
 
 
 # ---------------------------------------------------------------- app
@@ -97,6 +192,8 @@ def build_app(lab, saved: Saved):
     if sc is not None:
         sc["expected_gb"] = [expected_index_gb(n, 128, m) for n, m in zip(sc["n"], sc["method"])]
     cs = saved.table("cluster_sizes_balance.csv")
+    adaptive = {ds: a for ds in ADAPTIVE_DATASETS if (a := load_adaptive(ds)) is not None}
+    ah = {ds: adaptive_headline(a) for ds, a in adaptive.items()}
 
     with gr.Blocks(title="WarpRAG Performance Lab") as demo:
         gr.HTML(T.header(live, detail))
@@ -107,7 +204,7 @@ def build_app(lab, saved: Saved):
                               "We wrote the search engine from scratch in CUDA and measured it against the "
                               "industry standards (FAISS, PyTorch) on a Tesla T4."))
             gr.HTML(pipeline_strip(h.get("pipeline")))
-            gr.HTML(overview_cards(h))
+            gr.HTML(overview_cards(h, next(iter(ah.values()), None)))
             gr.HTML('<h3 style="margin:14px 0 4px">How to read this dashboard</h3>' + GUIDE)
             gr.HTML(T.takeaway("Search over 100,000 passages takes about a millisecond on the GPU; the "
                                "tabs show where that speed comes from and what it costs."))
@@ -313,7 +410,102 @@ def build_app(lab, saved: Saved):
             gr.HTML(T.takeaway("One knob trades speed for accuracy. The curve is measured over hundreds of "
                                "random queries, so the examples above are typical, not cherry-picked."))
 
-        # ============================================================ 5 scale
+        # ============================================================ 5 adaptive IVF (Contribution C)
+        with gr.Tab("Adaptive IVF"):
+            gr.HTML(T.caption("Normal IVF searches the same number of groups (<b>nprobe</b>) for every question, "
+                              "sized for the hardest ones. Here a small <b>learned model</b> (gradient-boosted "
+                              "trees, evaluated inside a CUDA kernel) looks at each question after a first quick "
+                              "look at 2 groups and predicts how many true neighbours each further group still "
+                              "holds; every question then scans only the groups worth their cost."))
+            if not adaptive:
+                gr.HTML(T.note("No adaptive results yet: run <code>python -m bench.run_bench --sections adaptive"
+                               "</code> on a GPU."))
+            else:
+                first = next(iter(adaptive))
+                prof = adaptive[first].profile
+                stage_ms = {}
+                if prof is not None and len(prof[(prof["batch"] == 1) & (prof["policy"] == "gain")]):
+                    stage_ms = prof[(prof["batch"] == 1) & (prof["policy"] == "gain")].iloc[0].to_dict()
+                gr.HTML(T.pipeline([(f"1 question · {adaptive[first].label.split(' (')[0]}", "batch 1"),
+                                    ("rank 64 nearest groups", T.fmt_ms(stage_ms["coarse_ms"]) if stage_ms else ""),
+                                    ("round 1: scan 2 groups", T.fmt_ms(stage_ms["round1_ms"]) if stage_ms else ""),
+                                    ("model: how many more?", T.fmt_ms(stage_ms["policy_ms"]) if stage_ms else ""),
+                                    ("round 2 + merge", T.fmt_ms(stage_ms["round2_ms"] + stage_ms["merge_ms"])
+                                     if stage_ms else "")], hot=3))
+                with gr.Row():
+                    ds_in = gr.Radio([(ADAPTIVE_DATASETS[d], d) for d in adaptive], value=first, label="Data",
+                                     scale=3)
+                    batch_in = gr.Radio(["4096", "16"], value="4096", label="Queries per call (batch)", scale=1)
+                ad_cards = gr.HTML()
+                ad_table = gr.HTML()
+                with gr.Tabs():
+                    with gr.Tab("Speed vs accuracy"):
+                        n_lam = len(adaptive_lams(adaptive[first]))
+                        effort = gr.Slider(1, n_lam, step=1, value=n_lam // 2 + 1,
+                                           label="How much may the model scan? (λ = price of one vector; "
+                                                 "right = lower price = more groups, higher recall)")
+                        knob_info = gr.HTML()
+                        ad_qps = gr.Plot(show_label=False)
+                    with gr.Tab("Work per question"):
+                        with gr.Row():
+                            ad_cost = gr.Plot(show_label=False)
+                            ad_hist = gr.Plot(show_label=False)
+                    with gr.Tab("Where the time goes"):
+                        ad_stages = gr.Plot(show_label=False)
+                        gr.HTML(T.note("Fusing the whole policy (sub-centroid distances, 26 features, tree walk, "
+                                       "budget scan) into one kernel with one block per question cut its cost "
+                                       "several-fold; it is still the price a single query pays."))
+                    with gr.Tab("Round 2 on the GPU"):
+                        ad_tl_cards = gr.HTML()
+                        ad_tl = gr.Plot(show_label=False)
+
+                def default_effort(a):
+                    lams, target = adaptive_lams(a), a.model.get("lam_recall95")
+                    if target is None:
+                        return len(lams) // 2 + 1
+                    return int(np.argmin([abs(np.log(l / target)) for l in lams])) + 1
+
+                def knob(ds, batch, eff):
+                    a = adaptive[ds]
+                    lam, info = adaptive_knob(a, int(batch), eff)
+                    band = ah[ds].get("band") if int(batch) == a.big else None
+                    return info, C.adaptive_recall_qps(a, int(batch), highlight=lam, band=band)
+
+                def show_dataset(ds, batch):
+                    a, hh = adaptive[ds], ah[ds]
+                    eff = default_effort(a)
+                    info, qfig = knob(ds, batch, eff)
+                    hist = C.adaptive_lists_hist(a, hh.get("plain_nprobe"), hh.get("gain_recall"))
+                    stages = C.adaptive_stages(a.profile) if a.profile is not None else C.empty("no profile")
+                    if a.timeline:
+                        tl = C.timeline_pair(a.timeline["naive"], a.timeline["chunked"],
+                                             f"Round 2 of the adaptive search · {a.label.split(' (')[0]} · batch 64 "
+                                             "· every question has its own budget")
+                        r2, sk = hh.get("round2_ms", {}), hh.get("round2_skew", {})
+                        tl_cards = T.cards([
+                            T.stat_card(f"{sk.get('naive', 0):.1f}× → {sk.get('chunked', 0):.1f}×",
+                                        "work of the biggest block vs the average (naive → chunked)", "",
+                                        C.color("warprag-ivf-chunked")),
+                            T.stat_card(f"{r2.get('naive', 0):.2f} → {r2.get('chunked', 0):.2f}", "round-2 time "
+                                        "(naive → chunked)", "the GPU's block scheduler already hides the imbalance",
+                                        T.WARN, "ms")])
+                    else:
+                        tl, tl_cards = C.empty("no round-2 timeline"), ""
+                    return (adaptive_cards(hh), adaptive_table(a), gr.update(maximum=len(adaptive_lams(a)), value=eff),
+                            info, qfig, C.adaptive_recall_cost(a), hist, stages, tl_cards, tl)
+
+                outs = [ad_cards, ad_table, effort, knob_info, ad_qps, ad_cost, ad_hist, ad_stages, ad_tl_cards, ad_tl]
+                ds_in.change(show_dataset, [ds_in, batch_in], outs)
+                batch_in.change(knob, [ds_in, batch_in, effort], [knob_info, ad_qps])
+                effort.release(knob, [ds_in, batch_in, effort], [knob_info, ad_qps])
+                demo.load(show_dataset, [ds_in, batch_in], outs)
+            gr.HTML(T.takeaway("Most questions are easy and stop after a few groups; the model spends the saved "
+                               "work on the hard ones. In batches of thousands that is 22–50% more questions per "
+                               "second at the same accuracy (95%). The model costs about a millisecond per call, "
+                               "so for small batches (1–16 questions) normal IVF is still faster: switch the batch "
+                               "to 16 to see it."))
+
+        # ============================================================ 6 scale
         with gr.Tab("Scale"):
             gr.HTML(T.caption("The same engines on 1, 5 and 10 million vectors. Exact search must read every "
                               "vector, so its time grows with the data; IVF reads only a few lists."))
@@ -342,7 +534,7 @@ def build_app(lab, saved: Saved):
             gr.HTML(T.takeaway("Exact search grows linearly (10× data → ~9× time); IVF grows far slower, so the "
                                "gap widens from ~6× at 1M to ~18× at 10M."))
 
-        # ============================================================ 6 under the hood
+        # ============================================================ 7 under the hood
         with gr.Tab("Under the hood"):
             gr.HTML(T.caption("How the kernels work, and which part of the course each idea comes from."))
             with gr.Tabs():
@@ -419,10 +611,11 @@ Tiling in shared memory, coalesced loads, register-resident queues, warps and SM
 (Inside the GPU), CUDA Graphs for launch overhead.</div></div>
 <div class="wr-unit"><div class="u">Unit IV</div><div class="t">Parallel algorithm design</div><div class="d">
 Decomposition into blocks, prefix sums (IVF build, chunk work lists), load balancing by chunking
-(Inside the GPU, simulator).</div></div>
+(Inside the GPU, simulator); variable work per query through masked work lists (Adaptive IVF).</div></div>
 <div class="wr-unit"><div class="u">Unit V</div><div class="t">Applied GPU programming</div><div class="d">
 PyTorch and FAISS baselines, CuPy + NVRTC kernel loading, the end-to-end RAG application
-(Ask WarpRAG).</div></div>
+(Ask WarpRAG), and a learned model (gradient-boosted trees) evaluated inside a CUDA kernel
+to give each query its own search budget (Adaptive IVF).</div></div>
 </div>"""
 
 

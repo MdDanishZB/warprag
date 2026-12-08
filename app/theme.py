@@ -102,6 +102,12 @@ footer {{ display: none !important; }}
 .wr-step {{ font-size:15px; line-height:1.55; color:{INK}; }}
 .wr-step h3 {{ margin: 0 0 6px; font-size:18px; }}
 .wr-guide li {{ margin: 3px 0; font-size:14.5px; }}
+.wr-table {{ border-collapse: collapse; width: 100%; font-size: 14px; margin: 6px 0 2px; }}
+.wr-table th, .wr-table td {{ padding: 6px 10px; border-bottom: 1px solid {LINE}; text-align: right; }}
+.wr-table th:first-child, .wr-table td:first-child {{ text-align: left; }}
+.wr-table th {{ color: {MUTED}; font-weight: 600; font-size: 12.5px; }}
+.wr-table td.best {{ font-weight: 700; color: {GOOD}; }}
+.wr-table td small {{ color: {MUTED}; font-weight: 400; }}
 """
 
 

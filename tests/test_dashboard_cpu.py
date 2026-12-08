@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 SIFT = ROOT / "results" / "sift1m"
+RAG = ROOT / "results" / "rag"
 HAVE_UI = all(importlib.util.find_spec(m) for m in ("plotly", "gradio"))
 HAVE_SIFT = (SIFT / "fused_batch.csv").is_file()
 
@@ -42,6 +43,8 @@ def results_root(with_snapshot: bool):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "sift1m").symlink_to(SIFT, target_is_directory=True)
+        if RAG.is_dir():
+            (root / "rag").symlink_to(RAG, target_is_directory=True)
         if with_snapshot:
             _write_snapshot(root / "demo")
         os.environ["WARPRAG_RESULTS"] = str(root)
@@ -111,6 +114,46 @@ def test_expected_index_size():
     assert expected_index_gb(10_000_000, 128, "warprag-ivf") > expected_index_gb(10_000_000, 128, "warprag-fused")
 
 
+
+def test_adaptive_headline_matches_the_sweep():
+    from app.results import adaptive_headline, best_reaching, load_adaptive, matched_recall, winning_band
+    with results_root(False):
+        a = load_adaptive("sift1m")
+        assert load_adaptive("no-such-dataset") is None
+    if a is None:
+        return  # no adaptive run saved yet
+    h = adaptive_headline(a)
+    g = best_reaching(a.at(a.big, "gain"), 0.95)
+    p = best_reaching(a.at(a.big, "plain"), 0.95)
+    assert g["recall10"] >= 0.95 and p["recall10"] >= 0.95
+    plain = a.at(a.big, "plain")  # interpolated rival lies between its measured neighbours
+    below, above = plain[plain["recall10"] <= g["recall10"]], plain[plain["recall10"] >= g["recall10"]]
+    assert above["qps"].max() <= h["plain_qps"] <= below["qps"].min()
+    assert abs(h["speedup"] - g["qps"] / h["plain_qps"]) < 1e-9 and h["gain_recall"] == g["recall10"]
+    assert 0 < h["vec_saving"] < 1, "learned policy should scan fewer vectors at the same recall"
+    m = matched_recall(a)
+    assert set(m["engine"]) >= {"plain", "fixed", "ratio", "gain"}
+    assert (m["recall10"] >= m["target"]).all()
+    lo, hi = winning_band(a)
+    assert 0 < lo <= hi <= 1
+    assert "trees" not in a.model, "the dashboard only needs the model metadata"
+
+
+def test_adaptive_knob_covers_every_lambda():
+    from app.dashboard import adaptive_cards, adaptive_knob, adaptive_lams, adaptive_table
+    from app.results import adaptive_headline, load_adaptive
+    with results_root(False):
+        a = load_adaptive("sift1m")
+    if a is None:
+        return
+    lams = adaptive_lams(a)
+    assert lams == sorted(lams, reverse=True)
+    for e in (1, len(lams) // 2, len(lams)):
+        lam, html = adaptive_knob(a, a.big, e)
+        assert lam == lams[e - 1] and "recall" in html
+    assert "q/s" in adaptive_table(a) and "+" in adaptive_cards(adaptive_headline(a))
+
+
 # ------------------------------------------------------------------ charts
 def test_every_chart_builder_returns_a_figure():
     import plotly.graph_objects as go
@@ -130,6 +173,14 @@ def test_every_chart_builder_returns_a_figure():
                              {"method": "warprag-ivf", "lat_p50_ms": 0.3}], "lat_p50_ms")]
         sc = s.table("scale.csv")
         figs += [C.scale_chart(sc, label) for label in C.SCALE_METRICS]
+        from app.results import adaptive_headline, load_adaptive
+        a = load_adaptive("sift1m")
+        if a is not None:
+            h = adaptive_headline(a)
+            figs += [C.adaptive_recall_qps(a, a.big, highlight=a.model.get("lam_recall95"), band=h.get("band")),
+                     C.adaptive_recall_qps(a, int(a.sweep["batch"].min())), C.adaptive_recall_cost(a),
+                     C.adaptive_lists_hist(a, h.get("plain_nprobe"), h.get("gain_recall")),
+                     C.adaptive_stages(a.profile)]
     for f in figs:
         assert isinstance(f, go.Figure)
         f.to_json()  # must serialise, which is what gradio does with it

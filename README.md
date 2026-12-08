@@ -10,6 +10,7 @@ A GPU vector search engine for retrieval-augmented generation, written from scra
 - Phase 4 (Contribution B, load-balanced chunked scan and SM timeline): done and measured on Kaggle. **Tier 1 complete.**
 - Phase 5 (full evaluation, CUDA Graphs, scale, transfer): done on a Kaggle T4; results in `results/sift1m/`, findings in [docs/phase5_findings.md](docs/phase5_findings.md).
 - Phase 6 (WarpRAG Performance Lab dashboard): built and checked offline on the saved results; the live run and the `results/demo/` snapshot on a Kaggle T4 are next.
+- Contribution C (learned, query-adaptive IVF on the GPU, branch `adaptive-ivf`): done and measured on SIFT1M and on the Wikipedia corpus with SQuAD questions. Write-up: [docs/contribution_c.md](docs/contribution_c.md).
 
 ## Layout
 
@@ -26,6 +27,8 @@ warprag/
                 ivf_build.cu   list counts, single-block prefix sum, scatter into lists (Phase 3)
                 ivf_scan.cu    naive IVF scan: one block per (query, probed list) (Phase 3; timing option Phase 4)
                 ivf_scan_chunked.cu  work items (count, scan, fill) + chunked scan (Phase 4)
+                adaptive_policy.cu   fused per-query budget: features + tree walk + cost rule (Contribution C)
+                tree_predict.cu      gradient-boosted trees, one thread per row (Contribution C)
   instrument/   timeline.py: SM timeline records -> table, lanes, summary, Gantt chart (Phase 4)
   engine/       cuda_loader.py  loads kernels, template instantiation, smoke test
                 ops.py          Python launchers for every kernel
@@ -34,9 +37,11 @@ warprag/
                 graphs.py       GraphedSearch: whole search captured as one CUDA Graph (Phase 5)
                 kmeans.py       train_kmeans: GPU Lloyd iterations, empty-cluster re-seeding (Phase 3)
                 ivf.py          CudaIVF: build (k-means, assign, scan, scatter) and search (Phase 3)
+                adaptive.py     AdaptiveIVF: two-round search with a per-query list budget (Contribution C)
   baselines/    numpy_bf.py (CPU), torch_bf.py (GPU), faiss_bf.py (Flat + IVF, CPU + GPU)
-  bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style
-  rag/          build_corpus, embed, generate, pipeline
+  bench/        paths, datasets, ground_truth, timer, run_bench, plots, plot_style,
+                adaptive_common / adaptive_train / adaptive_sim (Contribution C)
+  rag/          build_corpus, embed, generate, pipeline, queries (SQuAD question set)
   app/          dashboard.py (layout), theme, charts (Plotly), diagrams (SVG), results (saved CSVs),
                 live.py (LiveLab on the GPU + offline Replay), snapshot.py (records results/demo/)
   tests/        test_phase0_cpu.py (runs anywhere), test_phase0_gpu.py (Kaggle)
@@ -296,11 +301,12 @@ computed from the CSVs, so a re-run updates the whole dashboard.
 
 | Tab | What it shows |
 |---|---|
-| Overview | the 6 headline results as cards, and the RAG pipeline with ms per stage |
+| Overview | the headline results as cards, and the RAG pipeline with ms per stage |
 | Ask WarpRAG | a question answered from Wikipedia; engine toggle; an Amdahl bar showing how small the search slice is; every engine on the same question |
 | Benchmark race | CPU vs PyTorch vs FAISS vs our kernels on the RAG corpus, bars streaming in as each engine finishes; the full SIFT1M charts below |
 | Inside the GPU | naive vs chunked SM timelines with a time-cursor slider and the idle tail shaded (saved SIFT1M or live on the corpus) |
 | Speed vs accuracy | one nprobe knob: recall gauge, exact vs IVF passages with ✓/✗, the answer, and the recall curve over 512 queries |
+| Adaptive IVF | Contribution C: equal-recall cards and table, a λ knob over the recall/throughput curve, lists per question, time per stage, the round-2 SM timeline; Wikipedia corpus or SIFT1M |
 | Scale | 1M / 5M / 10M: latency, throughput, build time, memory against the T4's 16 GB |
 | Under the hood | fused-kernel step-through, a load-balancing simulator fed with the real list sizes, the roofline, and the syllabus map |
 
@@ -329,6 +335,41 @@ Tests (no GPU; with pytest, or as a plain script):
 ```bash
 python tests/test_dashboard_cpu.py
 ```
+
+## Contribution C: learned, query-adaptive IVF
+
+Normal IVF scans the same `nprobe` lists for every query. Here a gradient-boosted model, evaluated inside a
+CUDA kernel, predicts how many true neighbours each further list holds. Every query then scans only the lists
+worth their cost (`predicted neighbours − λ × vectors`). The two-round search reuses the fused coarse
+search (A) and the chunked scan (B): skipped lists are −1 in the probe matrix, so the scan kernels did not
+change. Details, related work and all numbers: [docs/contribution_c.md](docs/contribution_c.md).
+
+| Batch 4096, equal recall | Learned vs normal IVF | Vectors scanned | vs FAISS IVF |
+|---|---|---|---|
+| Wikipedia corpus, recall 0.956 | **1.50×** (11,157 vs 7,424 q/s) | −30% | 1.53× |
+| SIFT1M, recall 0.952 | **1.22×** (22,855 vs 18,726 q/s) | −22% | 1.07× |
+
+**Limits:**
+- The model costs 0.7–1.0 ms per call. At batch 1 and batch 16, normal IVF stays faster.
+- Above about 0.97 recall on the corpus, FAISS is faster.
+- Chunking evens out round-2 blocks (2.2× → 1.2× the average work) but does not make round 2 faster.
+
+```bash
+python3 bench/adaptive_sim.py            # CPU go/no-go simulation on SIFT1M (Mac)
+python3 tests/test_adaptive_cpu.py       # CPU tests
+# Kaggle T4: tests/test_adaptive.py, then
+python -m bench.run_bench --dataset sift1m --sections adaptive
+python -m rag.queries && python -m bench.run_bench --dataset rag --nlist 256 --chunk 128 --sections ivf,adaptive --no-cpu
+python -m rag.pipeline "What causes the seasons on Earth?" --engine warprag-ivf-adaptive
+```
+
+| Figure (`results/sift1m/`, `results/rag/`) | Content |
+|---|---|
+| `fig_adaptive_recall_qps.png`, `fig_adaptive_recall_qps_b16.png` | recall vs throughput: fixed nprobe, ratio rule, learned, FAISS (batch 4096 / 16) |
+| `fig_adaptive_recall_cost.png` | recall vs vectors scanned per query |
+| `fig_adaptive_lists.png` | lists per query chosen by the model vs the one fixed nprobe |
+| `fig_timeline_adaptive.png` | round-2 SM timeline, naive vs chunked |
+| `fig_adaptive_sim.png` (SIFT1M only) | the CPU simulation, including the oracle |
 
 ## Benchmark protocol
 
