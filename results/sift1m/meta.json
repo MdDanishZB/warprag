@@ -79,6 +79,12 @@
     "scale": {
       "status": "ok",
       "minutes": 1.3
+    },
+    "adaptive": {
+      "status": "ok",
+      "minutes": 7.35,
+      "cupy_mb_still_used": 503.4990234375,
+      "timestamp": "2026-12-08T14:13:29+00:00"
     }
   }
 }
