@@ -10,6 +10,7 @@ SIFT1M is looked up in this order:
 """
 from __future__ import annotations
 
+import os
 import sys
 import tarfile
 import urllib.request
@@ -99,6 +100,15 @@ def _extract_sift(tar_path: Path, out_dir: Path) -> None:
                 (out_dir / name).write_bytes(src.read())
 
 
+def _save_atomic(path: Path, a: np.ndarray) -> None:
+    """Write to a temporary file, then rename: a reader never sees a half-written cache file
+    (an interrupted conversion used to leave a truncated base.npy that later loads tripped over)."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        np.save(f, a)
+    os.replace(tmp, path)
+
+
 def load_sift1m() -> Dataset:
     cache = paths.data_dir() / "sift1m"
     npys = [cache / f for f in ("base.npy", "query.npy", "gt.npy")]
@@ -125,7 +135,7 @@ def load_sift1m() -> Dataset:
     xb, xq, gt = read_fvecs(found[0]), read_fvecs(found[1]), read_ivecs(found[2])
     cache.mkdir(parents=True, exist_ok=True)
     for p, a in zip(npys, (xb, xq, gt)):
-        np.save(p, a)
+        _save_atomic(p, a)
     return Dataset("sift1m", xb, xq, gt)
 
 
@@ -150,7 +160,7 @@ def load_glove100() -> Dataset:
     xq /= np.maximum(np.linalg.norm(xq, axis=1, keepdims=True), 1e-12)
     cache.mkdir(parents=True, exist_ok=True)
     for p, a in zip(npys, (xb, xq, gt)):
-        np.save(p, a)
+        _save_atomic(p, a)
     return Dataset("glove100", xb, xq, gt)
 
 
