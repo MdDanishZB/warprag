@@ -82,9 +82,9 @@
     },
     "adaptive": {
       "status": "ok",
-      "minutes": 7.35,
+      "minutes": 4.97,
       "cupy_mb_still_used": 503.4990234375,
-      "timestamp": "2026-12-08T14:13:29+00:00"
+      "timestamp": "2026-12-08T14:42:57+00:00"
     }
   }
 }
