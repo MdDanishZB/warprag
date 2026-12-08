@@ -56,7 +56,38 @@ def style_axes(ax) -> None:
     ax.title.set_color(INK)
 
 
+def _plain_number(v: float, _pos=None) -> str:
+    return f"{v:,.0f}" if v >= 1000 else f"{v:g}"
+
+
+def tidy_log_axis(axis, lo: float, hi: float) -> None:
+    """Plain-number labels (0.5, 2, 10,000) on a base-10 log axis, at 1-2-5 steps when the
+    range is a few decades, decades only when it is wider, and evenly spaced plain values
+    when it is under one decade. Minor ticks stay as unlabelled marks."""
+    import math
+
+    from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullFormatter
+
+    span = math.log10(hi / lo) if lo > 0 and hi > lo else 0.0
+    if span < 0.8:
+        axis.set_major_locator(MaxNLocator(nbins=5))
+    else:
+        axis.set_major_locator(LogLocator(base=10, subs=(1.0,) if span > 3 else (1.0, 2.0, 5.0)))
+    axis.set_major_formatter(FuncFormatter(_plain_number))
+    axis.set_minor_formatter(NullFormatter())
+
+
+def _tidy_log_axes(ax) -> None:
+    from matplotlib.ticker import FixedLocator
+
+    for axis, (lo, hi) in ((ax.xaxis, ax.get_xlim()), (ax.yaxis, ax.get_ylim())):
+        # axes whose ticks a figure set by hand (batch sizes, chunk sizes, DB sizes) keep them
+        if axis.get_scale() == "log" and not isinstance(axis.get_major_locator(), FixedLocator):
+            tidy_log_axis(axis, min(lo, hi), max(lo, hi))
+
+
 def finish(fig, ax, title: str, xlabel: str, ylabel: str, legend: bool = True):
+    _tidy_log_axes(ax)
     ax.set_title(title, fontsize=11, loc="left")
     ax.set_xlabel(xlabel, fontsize=10)
     ax.set_ylabel(ylabel, fontsize=10)

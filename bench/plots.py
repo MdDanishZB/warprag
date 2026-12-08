@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
 import pandas as pd  # noqa: E402
 
 from bench import paths  # noqa: E402
-from bench.plot_style import INK_MUTED, finish, method_style, new_figure  # noqa: E402
+from bench.plot_style import INK, INK_MUTED, finish, method_style, new_figure  # noqa: E402
 
 FLAT_CSVS = ("baselines.csv", "brute_batch.csv", "fused_batch.csv")
 IVF_CSVS = ("baselines.csv", "ivf_sweep.csv")
@@ -263,20 +263,13 @@ def fig_chunk_sweep(res: Path):
     ax.set_yscale("log")
     c = sorted(df["chunk"].unique())
     ax.set_xticks(c, [str(int(x)) for x in c])
+    # the four lines span the whole height, so the legend goes under the axes
+    ax.legend(frameon=False, fontsize=8, labelcolor=INK, ncol=2, loc="upper center", bbox_to_anchor=(0.5, -0.16))
     return finish(fig, ax, "Chunked scan: throughput vs chunk size", "chunk size (vectors per block)",
-                  "queries per second (log)")
+                  "queries per second (log)", legend=False)
 
 
 # ---------------------------------------------------------------- Phase 5: latency, scale, tables
-def _plain_log_ticks(axis) -> None:
-    """Log axis with plain numbers (0.12, 1, 25) instead of 1.2x10^-1 style labels."""
-    from matplotlib.ticker import FuncFormatter
-
-    fmt = FuncFormatter(lambda v, _: f"{v:g}")
-    axis.set_major_formatter(fmt)
-    axis.set_minor_formatter(fmt)
-
-
 def fig_latency(res: Path):
     """Single-query latency per method: p50 (filled) and p99 (open), log scale; graph = CUDA Graph replay."""
     p = res / "latency.csv"
@@ -300,7 +293,6 @@ def fig_latency(res: Path):
     labels = [f"{m}  ({k})" for m, k in zip(df["method"], df["kind"])]
     ax.set_yticks(range(len(df)), labels, fontsize=8)
     ax.set_xscale("log")
-    _plain_log_ticks(ax.xaxis)
     ax.grid(True, axis="x")
     return finish(fig, ax, "Single-query latency (one query per call; dot = p50, ring = p99)",
                   "milliseconds per call (log)", "")
@@ -330,7 +322,6 @@ def fig_scale(res: Path):
     sizes = sorted(df["n"].unique() / 1e6)
     ax.set_xticks(sizes, [f"{s:g}M" for s in sizes])
     ax.xaxis.set_minor_formatter(NullFormatter())
-    _plain_log_ticks(ax.yaxis)
     return finish(fig, ax, "Search latency vs database size (synthetic 128-d)",
                   "database size (vectors, log)", "batch-1 latency, p50 (ms, log)")
 

@@ -9,3 +9,4 @@ data/
 *.hdf5
 flagged/
 .ipynb_checkpoints/
+.DS_Store

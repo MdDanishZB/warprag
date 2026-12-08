@@ -81,12 +81,17 @@ def measure_latency(searcher, xq, k: int, batch: int, n_calls: int = 200, warmup
 
 
 def build_timed(searcher, xb) -> dict:
+    # Memory is read at the driver level (covers CuPy, PyTorch and FAISS alike), so return the
+    # allocators' cached free blocks first on both sides: otherwise blocks a build used and freed
+    # (e.g. the uploaded copy of xb, k-means scratch) are counted as part of the index.
+    free_gpu_memory()
     mem_before = gpu_memory_used_mb()
     t0 = time.perf_counter()
     searcher.build(xb)
     synchronize()
-    return {"method": searcher.name, "device": searcher.device,
-            "build_s": time.perf_counter() - t0,
+    build_s = time.perf_counter() - t0
+    free_gpu_memory()
+    return {"method": searcher.name, "device": searcher.device, "build_s": build_s,
             "gpu_mem_mb": gpu_memory_used_mb() - mem_before if searcher.device == "cuda" else 0.0}
 
 
@@ -665,16 +670,17 @@ def section_scale(ds, args, out: Path) -> None:
                 print(f"  n={n:>11,} {method:<16} skipped: needs ~{need:.1f} GB, {free_gb:.1f} GB free")
                 rows.append({"n": n, "method": method, "skipped": True, "need_gb": need, "free_gb": free_gb})
                 continue
+            pool = cp.get_default_memory_pool()
+            used_before = pool.used_bytes()  # whatever is alive already (queries, other sections)
             X = synthetic_gpu(n, dim)
             s = make()
-            pool = cp.get_default_memory_pool()
             t0 = time.perf_counter()
             s.build(X)
             synchronize()
             build_s = time.perf_counter() - t0
             del X
             free_gpu_memory()
-            mem_gb = pool.used_bytes() / 1e9  # what the built index keeps
+            mem_gb = (pool.used_bytes() - used_before) / 1e9  # what the built index keeps
             lat = measure_latency(s, xq, k, 1, n_calls=args.scale_calls, warmup=3)
             st = time_fn(lambda: run_batches(s, xq[:256], k, 256), "cuda", warmup=1, repeat=3)
             rows.append({"n": n, "method": method, "skipped": False, "build_s": build_s, "index_gb": mem_gb,
@@ -749,6 +755,15 @@ def parse_args(argv=None):
     return args
 
 
+def _cupy_used_mb() -> float:
+    """CuPy memory still held by live arrays; should drop back to ~0 after every section."""
+    try:
+        import cupy as cp
+        return cp.get_default_memory_pool().used_bytes() / 2**20
+    except Exception:
+        return 0.0
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     ds = datasets.load(args.dataset)
@@ -767,8 +782,12 @@ def main(argv=None) -> None:
             traceback.print_exc()
             status = f"FAILED: {type(e).__name__}: {e}"
             free_gpu_memory()
-        meta["sections_run"][sec] = {"status": status, "minutes": round((time.perf_counter() - t0) / 60, 2)}
-        print(f"== section {sec}: {status} ({meta['sections_run'][sec]['minutes']} min)", flush=True)
+        free_gpu_memory()
+        left_mb = _cupy_used_mb()
+        meta["sections_run"][sec] = {"status": status, "minutes": round((time.perf_counter() - t0) / 60, 2),
+                                     "cupy_mb_still_used": left_mb}
+        print(f"== section {sec}: {status} ({meta['sections_run'][sec]['minutes']} min, "
+              f"CuPy memory still in use {left_mb:.0f} MB)", flush=True)
         (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
     failed = [s for s, v in meta["sections_run"].items() if v["status"] != "ok"]
     print(f"\nDone. {len(args.sections) - len(failed)}/{len(args.sections)} sections ok"
