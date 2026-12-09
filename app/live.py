@@ -30,7 +30,8 @@ IVF_NLIST, IVF_NPROBE, CHUNK = 256, 16, 128
 RACE_BATCH, RACE_QUERIES, CPU_QUERIES = 256, 1024, 256
 LAT_CALLS, CPU_LAT_CALLS = 100, 15
 LIBRARY_NAME, MAX_UPLOADS, KB_TIMING = "library", 2, 7  # saved library name; uploads kept on the GPU
-EXPLAIN_TIMING, EXPLORER_SQUAD, CROWD_REPEAT = 20, 10, 3  # batch-1 timing repeats; SQuAD test questions offered
+EXPLAIN_TIMING, EXPLORER_SQUAD, CROWD_REPEAT = 20, 10, 3
+STREAM_EVERY, REPLAY_WORD_S = 0.06, 0.03  # s between streamed answer updates; replay pace per word  # batch-1 timing repeats; SQuAD test questions offered
 
 
 def _wall_ms(fn, repeat: int) -> np.ndarray:
@@ -139,6 +140,35 @@ class LiveLab:
         r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
         r["n_passages"], r["engine"] = self.n, engine
         return r
+
+    @gpu_locked
+    def _retrieve(self, question: str, engine: str, k: int) -> dict:
+        """Embed + search + inspection under the GPU lock (the first half of ask / ask_stream)."""
+        r = self.rag.retrieve(question, engine, k)
+        r["inspect"] = self._inspect(question, engine, r["passages"], k)
+        r["n_passages"], r["engine"] = self.n, engine
+        return r
+
+    def ask_stream(self, question: str, engine: str, k: int = 5, generate: bool = True):
+        """The Ask tab, stage by stage: {'stage': 'embed'|'search'|'token'|'done', ...} events with real timings.
+        Retrieval holds the GPU lock; the answer is written outside it (it touches no engine state), streamed
+        piece by piece and throttled to about STREAM_EVERY seconds between events."""
+        r = self._retrieve(question, engine, k)
+        yield {"stage": "embed", "embed_ms": r["embed_ms"]}
+        yield {"stage": "search", **{kk: r[kk] for kk in ("search_ms", "passages", "inspect", "n_passages", "engine")}}
+        gen = self.rag.generator if generate else None
+        if gen is None:
+            yield {"stage": "done", "answer": "(answer generation is off)", "generate_ms": 0.0}
+            return
+        t0 = last = time.perf_counter()
+        text = ""
+        for piece in gen.answer_stream(question, r["passages"]):
+            text += piece
+            now = time.perf_counter()
+            if now - last >= STREAM_EVERY:
+                last = now
+                yield {"stage": "token", "text": text, "generate_ms": (now - t0) * 1e3}
+        yield {"stage": "done", "answer": text.strip(), "generate_ms": (time.perf_counter() - t0) * 1e3}
 
     def _inspect(self, question: str, engine: str, passages: list[dict], k: int) -> dict:
         """Retrieval inspection for the Ask tab: exact top-k (fused brute force) and, for IVF engines,
@@ -629,6 +659,24 @@ class Replay:
             r["inspect"] = e["inspect"]
         r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
         return r
+
+    def ask_stream(self, question: str, engine: str, k: int = 5, generate: bool = True):
+        """The recorded answer, replayed with the same stages (and written out word by word)."""
+        r = self.ask(question, engine, k, generate)
+        yield {"stage": "embed", "embed_ms": r["embed_ms"], "replayed": True}
+        yield {"stage": "search", "search_ms": r["search_ms"], "passages": r["passages"],
+               "inspect": r.get("inspect"), "n_passages": r["n_passages"], "engine": engine, "replayed": True}
+        if not generate:
+            yield {"stage": "done", "answer": r["answer"], "generate_ms": 0.0, "replayed": True}
+            return
+        words = r["answer"].split(" ")
+        total = r["generate_ms"]
+        for i in range(1, len(words)):
+            time.sleep(REPLAY_WORD_S)
+            if i % 2 == 0:
+                yield {"stage": "token", "text": " ".join(words[:i]), "generate_ms": total * i / len(words),
+                       "replayed": True}
+        yield {"stage": "done", "answer": r["answer"], "generate_ms": total, "replayed": True}
 
     def compare(self, question: str, k: int = 5) -> list[dict]:
         return self.chat.get(question, {}).get("compare", [])

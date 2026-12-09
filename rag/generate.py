@@ -45,3 +45,35 @@ class Generator:
         ms = (time.perf_counter() - t0) * 1e3
         text = self.tok.decode(out[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
         return text.strip(), ms
+
+    def answer_stream(self, question: str, passages: list[dict]):
+        """Yield the answer piece by piece as the model writes it (same prompt and greedy decoding as
+        answer()). Generation runs in a thread feeding a TextIteratorStreamer; errors there are re-raised."""
+        import threading
+
+        import torch
+        from transformers import TextIteratorStreamer
+
+        prompt = self.tok.apply_chat_template(self.build_messages(question, passages),
+                                              tokenize=False, add_generation_prompt=True)
+        inputs = self.tok(prompt, return_tensors="pt").to(self.device)
+        streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True, timeout=120)
+        failed: list[BaseException] = []
+
+        def run():
+            try:
+                with torch.no_grad():
+                    self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False,
+                                        streamer=streamer)
+            except BaseException as e:  # noqa: BLE001 - surfaced to the caller after the stream ends
+                failed.append(e)
+                streamer.end()
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        for piece in streamer:
+            if piece:
+                yield piece
+        t.join()
+        if failed:
+            raise failed[0]

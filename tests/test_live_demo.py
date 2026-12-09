@@ -154,3 +154,15 @@ def test_router_sweep_and_crowd(lab):
     assert x["n"] == 256 and x["own_question"] and len(x["passages"]) == 5
     assert all(v["qps"] > 0 and 0 < v["recall10"] <= 1 for v in x["results"].values())
     lab._router = None                                            # back to the saved sweep for other tests
+
+
+@needs_corpus
+@pytest.mark.parametrize("engine", ["warprag-fused", "warprag-ivf-adaptive"])
+def test_ask_stream_stages_match_ask(lab, engine):
+    """The streamed Ask tab yields embed -> search -> done with the same passages as ask()."""
+    q = "What causes the seasons on Earth?"
+    evs = list(lab.ask_stream(q, engine, 5, generate=False))
+    assert [e["stage"] for e in evs] == ["embed", "search", "done"]
+    ref = lab.ask(q, engine, 5, generate=False)
+    assert [p["id"] for p in evs[1]["passages"]] == [p["id"] for p in ref["passages"]]
+    assert evs[1]["search_ms"] > 0 and "error" not in evs[1]["inspect"]

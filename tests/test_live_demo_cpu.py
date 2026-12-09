@@ -838,6 +838,102 @@ def test_staged_handlers_show_work_first():
     assert one[0] == T.working("busy") and one[1] == "done"
 
 
+# ------------------------------------------------------------------ UI-2: the live search pipeline (Ask tab)
+def _events(gen_ms=900.0):
+    ins = X.inspect([{"id": 110, "title": "A", "text": "t", "distance": 0.1}], [110, 30], _list_of(), PROBES, 4, 20)
+    return [{"stage": "embed", "embed_ms": 9.5},
+            {"stage": "search", "search_ms": 0.9, "passages": [{"id": 110, "title": "A", "text": "t", "distance": 0.1}],
+             "inspect": ins, "n_passages": 100000, "engine": "warprag-ivf"},
+            {"stage": "token", "text": "Axial", "generate_ms": 100.0},
+            {"stage": "token", "text": "Axial tilt [1]", "generate_ms": 300.0},
+            {"stage": "done", "answer": "Axial tilt [1].", "generate_ms": gen_ms}]
+
+
+def test_ask_state_and_pipeline_payload():
+    from app import widgets as W
+    s = W.ask_state(None, {"stage": "start"})
+    assert s["stage"] == 0 and W.pipeline_payload(s)["stage"] == 0
+    stages = []
+    for ev in _events():
+        s = W.ask_state(s, ev)
+        stages.append(s["stage"])
+    assert stages == [1, 2, 3, 3, 4] and s["answer"] == "Axial tilt [1]." and not s["gen_off"]
+    p = W.pipeline_payload(s, "WarpRAG IVF")
+    assert p["groups"] == [4, 20] and p["found"] == [1, 2] and p["words"] == 3 and p["n_passages"] == 100000
+    assert p["embed_ms"] == 9.5 and p["search_ms"] == 0.9 and p["generate_ms"] == 900.0
+    off = W.ask_state(W.ask_state(None, {"stage": "start"}), {"stage": "done", "answer": "(off)", "generate_ms": 0.0})
+    assert off["gen_off"]
+
+
+def test_ask_frames_stream_the_answer():
+    from app import widgets as W
+    from app.dashboard import ask_frame
+    s, frames = W.ask_state(None, {"stage": "start"}), []
+    for ev in _events():
+        s = W.ask_state(s, ev)
+        frames.append(ask_frame("Why seasons?", s, "WarpRAG IVF"))
+    pay, head, ans, pas = frames[0]                       # embed done: nothing below the widget yet
+    assert head == "" and ans == "" and pas == ""
+    _, head, ans, pas = frames[1]                         # search done: passages + header, no answer yet
+    assert "<b>100,000</b>" in head and "group #1 of the 4 searched" in pas and ans == ""
+    assert frames[2][2].endswith("</div>") and "▍" in frames[2][2] and "wr-sources" not in frames[2][2]
+    final = frames[-1][2]
+    assert "▍" not in final and '<li class="used">[1] A</li>' in final and "static" in final
+    assert frames[3][3] == frames[1][3]                   # passages unchanged while the answer streams
+
+
+def test_live_ask_stream_writes_outside_the_gpu_lock():
+    lab = _lab(_Overlap())
+    seen = []
+
+    class Gen:
+        def answer_stream(self, q, passages):
+            seen.append(lab.gpu._is_owned())              # generation must not hold the GPU lock
+            for w in ("Axial ", "tilt ", "[1]."):
+                yield w
+
+    lab.rag.generator = Gen()
+    lab._retrieve = lambda q, e, k: {"embed_ms": 9.0, "search_ms": 0.8, "passages": [], "inspect": {"error": "x"},
+                                     "n_passages": 10, "engine": e}
+    import app.live as live
+    old = live.STREAM_EVERY
+    live.STREAM_EVERY = 0.0
+    try:
+        evs = list(lab.ask_stream("q", "warprag-fused", 5, True))
+    finally:
+        live.STREAM_EVERY = old
+    assert [e["stage"] for e in evs] == ["embed", "search", "token", "token", "token", "done"]
+    assert evs[-1]["answer"] == "Axial tilt [1]." and seen == [False]
+    no_gen = list(lab.ask_stream("q", "warprag-fused", 5, False))
+    assert [e["stage"] for e in no_gen] == ["embed", "search", "done"] and no_gen[-1]["generate_ms"] == 0.0
+
+
+def test_offline_ask_stream_replays_the_recording():
+    import json
+    import app.live as live
+    from app.live import Replay
+    from app.results import Saved
+    chat = {"q": {"answer": "Earth is tilted [1] so seasons change.", "generate_ms": 900.0, "embed_ms": 8.0,
+                  "compare": [], "engines": {"warprag-fused": {"passages": [_pass(3)], "search_ms": 0.9}}}}
+    old_env, old_pace = os.environ.get("WARPRAG_RESULTS"), live.REPLAY_WORD_S
+    live.REPLAY_WORD_S = 0.0
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "demo").mkdir()
+        (Path(tmp) / "demo" / "chat_cache.json").write_text(json.dumps(chat))
+        os.environ["WARPRAG_RESULTS"] = tmp
+        try:
+            evs = list(Replay(Saved("sift1m")).ask_stream("q", "warprag-fused"))
+        finally:
+            live.REPLAY_WORD_S = old_pace
+            if old_env is None:
+                os.environ.pop("WARPRAG_RESULTS", None)
+            else:
+                os.environ["WARPRAG_RESULTS"] = old_env
+    st = [e["stage"] for e in evs]
+    assert st[:2] == ["embed", "search"] and st[-1] == "done" and "token" in st
+    assert evs[-1]["answer"] == chat["q"]["answer"] and all(e.get("replayed") for e in evs)
+
+
 # ------------------------------------------------------------------ plain-script runner
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

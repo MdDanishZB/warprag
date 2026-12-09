@@ -43,6 +43,28 @@ def ask_inspection_line(ins: dict) -> str:
     return f'<div class="wr-caption">{" · ".join(parts)}</div>'
 
 
+
+def ask_frame(question: str, s: dict, label: str) -> tuple[str, str, str, str]:
+    """(pipeline payload, header, answer card, passages) for the Ask tab's current streaming state."""
+    st = s.get("stage", 0)
+    head = answer = pas = ""
+    if st >= 2:
+        head = (f'<div class="wr-big">Searched <b>{s.get("n_passages", 0):,}</b> passages in '
+                f'<b>{T.fmt_ms(s.get("search_ms"))}</b> with {label}</div>')
+        ins = s.get("inspect") or {}
+        shown, ex_ids = s.get("passages") or [], None
+        if "found" in ins:
+            shown, ex_ids = ins["passages"], set(ins["exact_ids"])
+            head += ask_inspection_line(ins)
+        pas = T.passages_html(shown, exact_ids=ex_ids)
+    if st == 3:
+        answer = T.answer_html(question, (s.get("answer") or "") + " ▍", extra_cls="static")
+    elif st >= 4:
+        answer = T.answer_html(question, s.get("answer") or "",
+                               None if s.get("gen_off") else s.get("passages"), extra_cls="static")
+    return W.payload(W.pipeline_payload(s, label)), head, answer, pas
+
+
 # ---------------------------------------------------------------- tab 5: adaptive IVF (Contribution C)
 ENGINE_NAMES = {"plain": "Normal IVF (fixed nprobe)", "fixed": "Two rounds, fixed budget",
                 "ratio": "Distance-ratio rule (no ML)", "gain": "Learned budget (ours)", "faiss": "FAISS IVF (GPU)"}
@@ -352,31 +374,31 @@ def build_app(lab, saved: Saved):
                     gen = gr.Checkbox(value=True, label="generate an answer", scale=1)
                     ask = gr.Button("Ask", variant="primary", scale=1)
                     cmp_btn = gr.Button("Compare all engines on this question", scale=2)
-                big = gr.HTML()
+                pipe = W.widget("pipeline", height=150, value=W.PIPELINE_IDLE)
+                big = gr.HTML(T.note("Click an example question or type your own, then press <b>Ask</b>: "
+                                     "each stage lights up as it happens on the GPU."))
                 answer = gr.HTML()
-                amdahl = gr.Plot(show_label=False)
                 cmp_plot = gr.Plot(show_label=False, visible=False)
                 passages = gr.HTML()
 
                 def on_ask(q, eng, kk, g):
                     if not q:
-                        return "", T.note("Pick or type a question."), None, ""
+                        yield gr.update(), T.note("Pick, click or type a question."), "", ""
+                        return
+                    label = C.pretty(eng)
+                    s = W.ask_state(None, {"stage": "start"})
+                    last = [W.payload(W.pipeline_payload(s, label)), "", "", ""]
+                    yield tuple(last)
                     try:
-                        r = lab.ask(q[:QUESTION_MAX], eng, int(kk), bool(g))
+                        for ev in lab.ask_stream(q[:QUESTION_MAX], eng, int(kk), bool(g)):
+                            s = W.ask_state(s, ev)
+                            frame = ask_frame(q, s, label)
+                            yield tuple(gr.update() if f == l else f for f, l in zip(frame, last))  # only changes
+                            last = list(frame)
                     except KeyError as e:
-                        return "", T.note(str(e)), None, ""
+                        yield gr.update(), T.note(str(e)), "", ""
                     except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
-                        return "", gpu_error(e), None, ""
-                    head = (f'<div class="wr-big">Searched <b>{r["n_passages"]:,}</b> passages in '
-                            f'<b>{T.fmt_ms(r["search_ms"])}</b> with {C.pretty(eng)}</div>')
-                    ins = r.get("inspect") or {}
-                    shown, ex_ids = r["passages"], None
-                    if "found" in ins:
-                        shown, ex_ids = ins["passages"], set(ins["exact_ids"])
-                        head += ask_inspection_line(ins)
-                    return (head, T.answer_html(q, r["answer"], r["passages"] if r.get("generate_ms") else None),
-                            C.amdahl_bar(r["embed_ms"], r["search_ms"], r["generate_ms"]),
-                            T.passages_html(shown, exact_ids=ex_ids))
+                        yield gr.update(), gpu_error(e), "", ""
 
                 def on_cmp(q):
                     try:
@@ -386,13 +408,11 @@ def build_app(lab, saved: Saved):
                         rows = []
                     return gr.update(value=C.engine_compare(rows), visible=True)
 
-                ask_run = staged(on_ask, 4, 0, f"Searching {getattr(lab, 'n', 0):,} passages on the GPU …")
-                ask_io = ([question, engine, k, gen], [big, answer, amdahl, passages])
-                ask.click(ask_run, *ask_io)
+                ask_io = ([question, engine, k, gen], [pipe, big, answer, passages])
+                ask.click(on_ask, *ask_io)
                 for b, c in ask_chips:
-                    b.click(lambda c=c: c, None, question).then(ask_run, *ask_io)
+                    b.click(lambda c=c: c, None, question).then(on_ask, *ask_io)
                 cmp_btn.click(on_cmp, [question], [cmp_plot])
-                demo.load(on_ask, [question, engine, k, gen], [big, answer, amdahl, passages])
             gr.HTML(T.takeaway("The vector search is a tiny slice of the total time; the language model "
                                "dominates. That is Amdahl's law: the faster search matters most when the "
                                "database grows to millions of passages or many users ask at once."))

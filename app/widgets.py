@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent / "static"
-KINDS = ("pulse",)  # grows phase by phase: pipeline, decision, smplayer, race, crowd, map
+KINDS = ("pulse", "pipeline")  # grows phase by phase: decision, smplayer, race, crowd, map
 
 
 def head() -> str:
@@ -68,3 +68,38 @@ def pulse_payload(label: str, value: float, unit: str = "", bars=None, decimals:
     top = max(bars) if bars else 1.0
     return {"label": label, "value": float(value), "unit": unit, "decimals": int(decimals),
             "bars": [b / top if top else 0.0 for b in bars], "names": list(names or []), "highlight": highlight}
+
+
+# ---------------------------------------------------------------- Ask tab: the live search pipeline
+STAGE = {"start": 0, "embed": 1, "search": 2, "token": 3, "done": 4}
+
+
+def ask_state(state: dict | None, event: dict) -> dict:
+    """Fold one LiveLab.ask_stream event into the Ask tab's state (pure: the handler keeps the state)."""
+    s = dict(state or {"stage": 0, "embed_ms": None, "search_ms": None, "generate_ms": None, "answer": ""})
+    st = event.get("stage", "start")
+    s["stage"] = max(s["stage"], STAGE[st])
+    for k in ("embed_ms", "search_ms", "generate_ms", "passages", "inspect", "n_passages", "engine", "replayed"):
+        if k in event:
+            s[k] = event[k]
+    if st == "token":
+        s["answer"] = event["text"]
+    elif st == "done":
+        s["answer"] = event["answer"]
+        s["gen_off"] = not event.get("generate_ms")
+    return s
+
+
+PIPELINE_IDLE = {"stage": -1}  # the Ask tab before the first question: every stage waiting
+
+
+def pipeline_payload(s: dict, engine_label: str = "") -> dict:
+    """Pipeline widget data: which stages are done, their real times, and what the GPU stage found."""
+    ins = s.get("inspect") or {}
+    groups = [ins["groups_scanned"], ins["groups_total"]] if ins.get("groups_scanned") else None
+    found = [ins["found"], ins["k"]] if "found" in ins else None
+    return {"stage": s.get("stage", 0), "embed_ms": s.get("embed_ms"), "search_ms": s.get("search_ms"),
+            "generate_ms": s.get("generate_ms"), "n_passages": s.get("n_passages") or 0,
+            "engine": engine_label, "groups": groups, "found": found,
+            "words": len((s.get("answer") or "").split()), "gen_off": bool(s.get("gen_off")),
+            "replayed": bool(s.get("replayed"))}

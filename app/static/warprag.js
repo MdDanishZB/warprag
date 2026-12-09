@@ -87,6 +87,26 @@
     requestAnimationFrame(step);
   };
 
+  /** Animate a number in `node` from `from` to `to` with formatter `fmt` (cancels a running tween). */
+  WR.tween = (node, from, to, fmt, ms = 600) => {
+    if (!node) return;
+    if (node._wrT) cancelAnimationFrame(node._wrT);
+    if (from === to || from == null) {
+      node.textContent = fmt(to);
+      return;
+    }
+    const t0 = performance.now();
+    const step = (now) => {
+      const p = WR.ease((now - t0) / ms);
+      node.textContent = fmt(from + (to - from) * p);
+      if (p < 1) node._wrT = requestAnimationFrame(step);
+    };
+    node._wrT = requestAnimationFrame(step);
+  };
+
+  /** 0.42 ms / 12.3 ms / 1.24 s */
+  WR.ms = (v) => (v == null ? "–" : v < 1 ? v.toFixed(2) + " ms" : v < 1000 ? v.toFixed(1) + " ms" : (v / 1000).toFixed(2) + " s");
+
   // count up every new stat card / headline number as it appears
   const scan = (root) => {
     if (!root.querySelectorAll) return;
@@ -112,7 +132,7 @@
       return;
     }
     try {
-      fn(box, data || {});
+      fn(box, data || {}, el);
     } catch (e) {
       console.error("WarpRAG render", kind, e);
       box.innerHTML = `<div class="wr-note">Animation failed (${e.message}); the numbers below are unaffected.</div>`;
@@ -159,5 +179,64 @@
       });
       v.textContent = WR.fmt((d.value || 0) * WR.ease(p), d.decimals || 0);
     });
+  };
+
+  // ---------------------------------------------------------------- renderer: pipeline (Ask WarpRAG)
+  // Question -> embed -> GPU search -> LLM answer, lit stage by stage as the real events arrive, then the
+  // time split (Amdahl): how small the GPU search slice is next to the language model.
+  WR.renderers.pipeline = (box, d, root) => {
+    const prev = root._wrPipe || { stage: -1 };
+    root._wrPipe = d;
+    const st = d.stage || 0;
+    const gen = !d.gen_off;
+    const search = [
+      d.n_passages ? WR.fmt(d.n_passages) + " passages" : "",
+      d.groups ? `${d.groups[0]} of ${d.groups[1]} groups` : "",
+      d.found ? `${d.found[0]}/${d.found[1]} exact matches` : "",
+    ].filter(Boolean).join(" · ");
+    const stages = [
+      { n: "Question", t: "", d: "you" },
+      { n: "Embed", t: d.embed_ms, d: "MiniLM, 384 numbers" },
+      { n: "GPU search", t: d.search_ms, d: (d.engine ? d.engine + " · " : "") + search, gpu: true },
+      { n: "Answer", t: d.generate_ms, d: !gen ? "generation off" : st >= 4 ? `${d.words} words` : st >= 2 ? `writing… ${d.words} words` : "language model" },
+    ];
+    const stateFor = (i, g) => {
+      if (g < 0) return "wait"; // idle: nothing asked yet
+      if (i === 0) return "done";
+      const doneAt = [0, 1, 2, 4][i];
+      if (g >= doneAt) return "done";
+      const activeAt = [[], [0], [1], [2, 3]][i];
+      return activeAt.includes(g) ? "active" : "wait";
+    };
+    const html = stages.map((s, i) => {
+      const now = stateFor(i, st);
+      const just = now === "done" && stateFor(i, prev.stage) !== "done" ? " just" : "";
+      const next = i + 1 < stages.length ? stateFor(i + 1, st) : null;
+      const conn = next == null ? "" : `<div class="wr-pl-c ${next === "active" ? "flow" : next === "done" ? "done" : ""}"><i></i></div>`;
+      return `<div class="wr-pl-s ${now}${just}${s.gpu ? " gpu" : ""}"><div class="n">${s.n}</div>` +
+        `<div class="t" data-i="${i}">${i ? WR.ms(s.t) : "?"}</div><div class="d"></div></div>${conn}`;
+    }).join("");
+    box.innerHTML = `<div class="wr-pl">${html}</div><div class="wr-pl-split"></div>`;
+    box.querySelectorAll(".wr-pl-s .d").forEach((n, i) => (n.textContent = stages[i].d));
+    // tween the times from their previous values
+    [null, "embed_ms", "search_ms", "generate_ms"].forEach((k, i) => {
+      if (!k || d[k] == null) return;
+      WR.tween(box.querySelector(`.t[data-i="${i}"]`), prev[k] == null ? 0 : prev[k], d[k], WR.ms, 500);
+    });
+    if (d.replayed) WR.badge(box, "replay of a recorded run");
+    // the time split, once everything is done
+    if (st >= 4 && d.embed_ms != null && d.search_ms != null) {
+      const parts = [["embed", d.embed_ms], ["GPU search", d.search_ms], ["answer", gen ? d.generate_ms || 0 : 0]];
+      const tot = parts.reduce((a, p) => a + p[1], 0) || 1;
+      const pct = (v) => (100 * v) / tot;
+      const sp = box.querySelector(".wr-pl-split");
+      sp.innerHTML = `<div class="bar">${parts.map(([n, v], i) => `<span class="seg s${i}" style="--w:${Math.max(pct(v), 0.6)}%"></span>`).join("")}</div>
+        <div class="lbl"></div>`;
+      const s = pct(d.search_ms);
+      sp.querySelector(".lbl").textContent = gen
+        ? `GPU search is ${s < 1 ? s.toFixed(2) : s.toFixed(1)}% of the ${WR.ms(tot)} total: the language model dominates (Amdahl's law).`
+        : `Total ${WR.ms(tot)}: GPU search ${WR.ms(d.search_ms)}, embedding ${WR.ms(d.embed_ms)}.`;
+      requestAnimationFrame(() => sp.classList.add("show"));
+    }
   };
 })();

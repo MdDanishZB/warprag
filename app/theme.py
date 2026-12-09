@@ -144,6 +144,39 @@ button[role="tab"] {{ font-size: 15.5px !important; font-weight: 600 !important;
 .wr-pulse-u {{ font-size: 16px; color: #9fb3cf; }}
 .wr-pulse-l {{ flex-basis: 100%; font-size: 14px; color: #cfdaea; }}
 
+/* live search pipeline (Ask tab) */
+.wr-answer.static {{ animation: none; }}
+.wr-w-pipeline {{ padding-top: 32px !important; }}
+.wr-pl {{ display: flex; align-items: stretch; gap: 0; }}
+.wr-pl-s {{ flex: 1; min-width: 0; border-radius: 12px; padding: 12px 14px; text-align: center;
+  background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.10); transition: all .3s ease; }}
+.wr-pl-s .n {{ font-size: 12.5px; text-transform: uppercase; letter-spacing: .08em; color: #9fb3cf; }}
+.wr-pl-s .t {{ font-size: 28px; font-weight: 800; color: #e6edf7; margin-top: 4px; font-variant-numeric: tabular-nums; }}
+.wr-pl-s .d {{ font-size: 12.5px; color: #9fb3cf; margin-top: 4px; min-height: 18px; }}
+.wr-pl-s.wait {{ opacity: .45; }}
+.wr-pl-s.active {{ border-color: #5eead4; box-shadow: 0 0 0 0 rgba(94,234,212,.5); animation: wr-glow 1.1s ease-in-out infinite; }}
+.wr-pl-s.done {{ border-color: rgba(94,234,212,.45); }}
+.wr-pl-s.done .t {{ color: #5eead4; }}
+.wr-pl-s.gpu.done {{ background: rgba(94,234,212,.10); }}
+.wr-pl-s.just {{ animation: wr-pop .5s ease; }}
+@keyframes wr-glow {{ 50% {{ box-shadow: 0 0 18px 2px rgba(94,234,212,.35); }} }}
+@keyframes wr-pop {{ 0% {{ transform: scale(.96); }} 60% {{ transform: scale(1.04); }} 100% {{ transform: none; }} }}
+.wr-pl-c {{ flex: 0 0 34px; align-self: center; height: 2px; background: rgba(255,255,255,.15); position: relative; }}
+.wr-pl-c.done {{ background: rgba(94,234,212,.6); }}
+.wr-pl-c.flow i {{ position: absolute; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: #5eead4;
+  box-shadow: 0 0 10px #5eead4; animation: wr-flow .8s linear infinite; }}
+@keyframes wr-flow {{ from {{ left: -5px; }} to {{ left: 29px; }} }}
+.wr-pl-split {{ margin-top: 14px; opacity: 0; transition: opacity .4s ease; }}
+.wr-pl-split.show {{ opacity: 1; }}
+.wr-pl-split .bar {{ display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: rgba(255,255,255,.08); }}
+.wr-pl-split .seg {{ width: 0; transition: width 1s cubic-bezier(.2,.7,.2,1); }}
+.wr-pl-split.show .seg {{ width: var(--w); }}
+.wr-pl-split .s0 {{ background: #8aa4c8; }}
+.wr-pl-split .s1 {{ background: #5eead4; box-shadow: 0 0 10px #5eead4; }}
+.wr-pl-split .s2 {{ background: #3b6fb6; }}
+.wr-pl-split .lbl {{ font-size: 14px; color: #cfdaea; margin-top: 8px; }}
+@media (max-width: 800px) {{ .wr-pl {{ flex-direction: column; }} .wr-pl-c {{ display: none; }} }}
+
 /* "the GPU is working" placeholder while a handler runs */
 @keyframes wr-shimmer {{ from {{ background-position: -400px 0; }} to {{ background-position: 400px 0; }} }}
 .wr-working {{ display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-radius: 12px;
@@ -266,7 +299,7 @@ def cited(answer: str, n_sources: int) -> set[int]:
     return {int(m) for m in re.findall(r"\[(\d+)\]", answer or "") if 1 <= int(m) <= n_sources}
 
 
-def answer_html(question: str, answer: str, sources: list[dict] | None = None) -> str:
+def answer_html(question: str, answer: str, sources: list[dict] | None = None, extra_cls: str = "") -> str:
     """The answer card. With sources (the retrieved passages, in prompt order), citations [n] are
     highlighted and a numbered source list follows; the cited sources are marked."""
     import re
@@ -279,4 +312,5 @@ def answer_html(question: str, answer: str, sources: list[dict] | None = None) -
         items = "".join(f'<li class="{"used" if i in used else ""}">[{i}] {esc(p.get("title", ""))}</li>'
                         for i, p in enumerate(sources, 1))
         src = f'<ol class="wr-sources">{items}</ol>'
-    return f'<div class="wr-answer"><div class="q">Q: {esc(question)}</div>{body}{src}</div>'
+    cls = f"wr-answer {extra_cls}".strip()
+    return f'<div class="{cls}"><div class="q">Q: {esc(question)}</div>{body}{src}</div>'
