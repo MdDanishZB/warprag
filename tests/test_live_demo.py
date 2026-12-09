@@ -84,11 +84,15 @@ def test_oracle_matches_a_direct_recomputation(corpus):
         assert m == (eng.P if beyond else max(rk) + 1)
 
 
-@needs_corpus
-def test_live_explain_end_to_end():
-    """LiveLab.explain on a real question: consistent numbers, kernel decision reproduced."""
+@pytest.fixture(scope="module")
+def lab():
     from app.live import LiveLab
-    lab = LiveLab(use_llm=False)
+    return LiveLab(use_llm=False)
+
+
+@needs_corpus
+def test_live_explain_end_to_end(lab):
+    """LiveLab.explain on a real question: consistent numbers, kernel decision reproduced."""
     d = lab.adaptive_defaults()
     for lam in (d["lams"][0], d["lam95"], d["lams"][-1]):
         x = lab.explain("What causes the seasons on Earth?", lam)
@@ -100,3 +104,20 @@ def test_live_explain_end_to_end():
     cheap = lab.explain("What causes the seasons on Earth?", d["lams"][0])
     rich = lab.explain("What causes the seasons on Earth?", d["lams"][-1])
     assert rich["m_kernel"] >= cheap["m_kernel"]
+
+
+@needs_corpus
+@pytest.mark.parametrize("engine", ["warprag-fused", "warprag-ivf", "warprag-ivf-adaptive"])
+def test_ask_inspection(lab, engine):
+    """Ask tab: exact marks agree with the exact engine; IVF passages come from groups the question searched."""
+    r = lab.ask("What causes the seasons on Earth?", engine, 5, generate=False)
+    ins = r["inspect"]
+    assert "error" not in ins, ins
+    assert ins["found"] == sum(p["exact"] for p in ins["passages"]) and ins["k"] == 5
+    if engine == "warprag-fused":
+        assert ins["found"] == 5 and ins["groups_scanned"] is None
+    else:
+        assert 1 <= ins["groups_scanned"] <= ins["groups_total"]
+        assert all(p["where"].startswith("group #") for p in ins["passages"])  # never outside the searched groups
+    if engine == "warprag-ivf-adaptive":
+        assert ins["groups_scanned"] == int(lab.rag.engine(engine).last_m[0])

@@ -20,7 +20,8 @@ import numpy as np
 import pandas as pd
 
 NPROBES = (1, 2, 4, 8, 16, 32, 64)
-CHAT_ENGINES = ("warprag-fused", "warprag-ivf", "faiss-flat-gpu", "torch-flat-gpu")
+CHAT_ENGINES = ("warprag-fused", "warprag-ivf", "warprag-ivf-adaptive", "faiss-flat-gpu", "torch-flat-gpu")
+IVF_ENGINES = ("warprag-ivf", "warprag-ivf-adaptive")
 RACE_ORDER = ("numpy-flat-cpu", "torch-flat-gpu", "faiss-flat-gpu", "faiss-ivf-gpu",
               "warprag-twostep", "warprag-fused", "warprag-ivf")
 IVF_NLIST, IVF_NPROBE, CHUNK = 256, 16, 128
@@ -108,6 +109,7 @@ class LiveLab:
     @gpu_locked
     def ask(self, question: str, engine: str, k: int = 5, generate: bool = True) -> dict:
         r = self.rag.retrieve(question, engine, k)
+        r["inspect"] = self._inspect(question, engine, r["passages"], k)  # same lock: last_m is this search's
         if generate and self.rag.generator is not None:
             r["answer"], r["generate_ms"] = self.rag.generator.answer(question, r["passages"])
         else:
@@ -115,6 +117,30 @@ class LiveLab:
         r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
         r["n_passages"], r["engine"] = self.n, engine
         return r
+
+    def _inspect(self, question: str, engine: str, passages: list[dict], k: int) -> dict:
+        """Retrieval inspection for the Ask tab: exact top-k (fused brute force) and, for IVF engines,
+        the group each passage came from and how many groups this question searched (app.explain.inspect).
+        Called inside ask (GPU lock held), right after the engine's search."""
+        try:
+            from app import explain as X
+            from baselines.common import to_device
+            from rag.embed import embed_query
+
+            fused = self.rag.engine("warprag-fused")
+            qd = to_device(embed_query(question))
+            exact = _ids(fused.search(qd, k)[1])[0]
+            if engine not in IVF_ENGINES:
+                return X.inspect(passages, exact)
+            s = self.rag.engine(engine)
+            if engine == "warprag-ivf-adaptive":
+                scanned, probes, total = int(s.last_m[0]), _ids(s.base.probe(qd, s.P))[0], s.base.nlist
+            else:
+                scanned = int(s.nprobe)
+                probes, total = _ids(s.probe(qd, scanned))[0], s.nlist
+            return X.inspect(passages, exact, self._list_of(engine), probes, scanned, total)
+        except Exception as e:  # noqa: BLE001 - inspection is extra; never break the answer
+            return {"error": f"{type(e).__name__}: {e}"}
 
     @gpu_locked
     def compare(self, question: str, k: int = 5) -> list[dict]:
@@ -315,10 +341,20 @@ class LiveLab:
             self._adef = {"lams": lams, "lam95": lam95, "plain_nprobe": nprobe}
         return self._adef
 
-    def _list_of(self):
-        if getattr(self, "_lov", None) is None:
-            self._lov = _ids(self.rag.engine("warprag-ivf-adaptive").list_of_vector())
-        return self._lov
+    def _list_of(self, engine: str = "warprag-ivf-adaptive") -> np.ndarray:
+        """(N,) IVF group of every passage in that engine's index (cached per engine)."""
+        cache = self.__dict__.setdefault("_lovs", {})
+        if engine not in cache:
+            import cupy as cp
+
+            from engine.adaptive import row_lists
+
+            b = self.rag.engine(engine)
+            b = getattr(b, "base", b)  # AdaptiveIVF shares a CudaIVF
+            out = cp.empty(b.ids.shape[0], dtype=cp.int32)
+            out[b.ids] = row_lists(b.list_off, b.ids.shape[0]).astype(cp.int32)
+            cache[engine] = _ids(out)
+        return cache[engine]
 
     @gpu_locked
     def explain(self, question: str, lam: float | None = None, k: int = 10, show: int = 5) -> dict:

@@ -109,3 +109,25 @@ def verdict(x: dict) -> str:
     else:
         where = "the model stopped exactly at the oracle"
     return f"{where[0].upper()}{where[1:]} and found {found} of the {k} exact neighbours."
+
+
+# ---------------------------------------------------------------- Ask tab: retrieval inspection
+def inspect(passages: list[dict], exact_ids, list_of=None, probes=None, scanned: int | None = None,
+            total: int | None = None) -> dict:
+    """Mark each retrieved passage: also in the exact top-k or not, and (IVF engines) which of the question's
+    nearest groups it came from. Returns annotated copies plus a summary for the header line."""
+    exact = [int(i) for i in exact_ids if int(i) >= 0]
+    ex = set(exact)
+    rank_of = {int(g): r for r, g in enumerate(probes)} if probes is not None else {}
+    out = []
+    for p in passages:
+        q = dict(p)
+        q["exact"] = int(p["id"]) in ex
+        if list_of is not None and probes is not None:
+            r = rank_of.get(int(list_of[int(p["id"])]))
+            q["where"] = (f"group #{r + 1} of the {scanned} searched" if r is not None
+                          else "group outside the searched ones")
+        out.append(q)
+    found = sum(q["exact"] for q in out)
+    return {"passages": out, "exact_ids": exact, "found": found, "k": len(exact),
+            "groups_scanned": scanned, "groups_total": total}

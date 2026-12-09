@@ -92,6 +92,16 @@ GUIDE = """<ol class="wr-guide">
 </ol>"""
 
 
+
+# ---------------------------------------------------------------- tab 1: ask (retrieval inspection)
+def ask_inspection_line(ins: dict) -> str:
+    """Under the search time: how many of the exact top-k this engine found and, for IVF, the groups searched."""
+    parts = [f'found <b>{ins["found"]}</b> of the {ins["k"]} passages exact search returns']
+    if ins.get("groups_scanned"):
+        parts.append(f'searched <b>{ins["groups_scanned"]}</b> of {ins["groups_total"]} groups for this question')
+    return f'<div class="wr-caption">{" · ".join(parts)}</div>'
+
+
 # ---------------------------------------------------------------- tab 5: adaptive IVF (Contribution C)
 ENGINE_NAMES = {"plain": "Normal IVF (fixed nprobe)", "fixed": "Two rounds, fixed budget",
                 "ratio": "Distance-ratio rule (no ML)", "gain": "Learned budget (ours)", "faiss": "FAISS IVF (GPU)"}
@@ -291,9 +301,14 @@ def build_app(lab, saved: Saved):
                         return "", T.note(str(e)), None, ""
                     head = (f'<div class="wr-big">Searched <b>{r["n_passages"]:,}</b> passages in '
                             f'<b>{T.fmt_ms(r["search_ms"])}</b> with {C.pretty(eng)}</div>')
-                    return (head, T.answer_html(q, r["answer"]),
+                    ins = r.get("inspect") or {}
+                    shown, ex_ids = r["passages"], None
+                    if "found" in ins:
+                        shown, ex_ids = ins["passages"], set(ins["exact_ids"])
+                        head += ask_inspection_line(ins)
+                    return (head, T.answer_html(q, r["answer"], r["passages"] if r.get("generate_ms") else None),
                             C.amdahl_bar(r["embed_ms"], r["search_ms"], r["generate_ms"]),
-                            T.passages_html(r["passages"]))
+                            T.passages_html(shown, exact_ids=ex_ids))
 
                 def on_cmp(q):
                     rows = lab.compare(q) if q else []

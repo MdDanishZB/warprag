@@ -1,4 +1,4 @@
-"""Live demo: the parts that need no GPU (GPU lock, adaptive search explorer; later phases add more).
+"""Live demo: the parts that need no GPU (GPU lock, adaptive search explorer, Ask-tab inspection).
 
 Runs with pytest on Kaggle, or as a plain script anywhere:  python3 tests/test_live_demo_cpu.py
 LiveLab is built without its constructor (no corpus, no GPU) and given fake engines.
@@ -42,6 +42,9 @@ class _FakeRag:
 
     def __init__(self, overlap: _Overlap):
         self.overlap = overlap
+
+    def engine(self, name):
+        raise RuntimeError("no GPU engines in this test")
 
     def retrieve(self, question, engine, k):
         with self.overlap:
@@ -309,6 +312,56 @@ def test_app_builds_with_the_explorer_tab():
             s = Saved("sift1m")
             demo = build_app(Replay(s), s)
             assert isinstance(demo, gr.Blocks)
+
+
+# ------------------------------------------------------------------ phase 2a: Ask-tab retrieval inspection
+def _pass(i):
+    return {"id": i, "title": f"Article {i}", "text": "t", "distance": 0.1 * i}
+
+
+def test_inspection_marks_exact_and_groups():
+    found = [_pass(i) for i in (110, 30, 150)]
+    ins = X.inspect(found, np.array([110, 30, 31, 70, 1]), _list_of(), PROBES, scanned=4, total=20)
+    assert [p["exact"] for p in ins["passages"]] == [True, True, False]
+    assert ins["found"] == 2 and ins["k"] == 5 and ins["groups_scanned"] == 4
+    # 110 -> group 11 (rank 0), 30 -> group 3 (rank 1), 150 -> group 15 (not among the candidates)
+    assert [p["where"] for p in ins["passages"]] == ["group #1 of the 4 searched", "group #2 of the 4 searched",
+                                                     "group outside the searched ones"]
+    assert "where" not in found[0]  # copies, the originals (prompt order for the LLM) are untouched
+    flat = X.inspect(found, [110, 30])
+    assert "where" not in flat["passages"][0] and flat["groups_scanned"] is None
+
+
+def test_answer_card_cites_numbered_sources():
+    from app import theme as T
+    srcs = [{"title": "Season"}, {"title": "Axial tilt"}, {"title": "Orbit"}]
+    html = T.answer_html("q", "Because of the tilt [2] and <b> [7].", srcs)
+    assert T.cited("Because of the tilt [2] and [7].", 3) == {2}
+    assert '<span class="wr-cite">[2]</span>' in html and "[7]" in html and "wr-cite\">[7]" not in html
+    assert '<li class="used">[2] Axial tilt</li>' in html and '<li class="">[1] Season</li>' in html
+    assert "&lt;b&gt;" in html  # the answer is escaped
+    assert "wr-sources" not in T.answer_html("q", "plain")
+
+
+def test_passage_cards_show_the_group():
+    from app import theme as T
+    html = T.passages_html([{**_pass(3), "where": "group #2 of the 16 searched"}], exact_ids={3})
+    assert "group #2 of the 16 searched · distance" in html and "✓" in html
+
+
+def test_ask_header_line():
+    from app.dashboard import ask_inspection_line
+    line = ask_inspection_line({"found": 4, "k": 5, "groups_scanned": 11, "groups_total": 256})
+    assert "<b>4</b> of the 5" in line and "<b>11</b> of 256 groups" in line
+    assert "groups" not in ask_inspection_line({"found": 5, "k": 5, "groups_scanned": None})
+
+
+def test_ask_survives_a_failed_inspection():
+    lab = _lab(_Overlap())  # no GPU here: the inspection fails, the answer must not
+    r = lab.ask("q", "warprag-ivf-adaptive", 5, generate=False)
+    assert "error" in r["inspect"] and r["engine"] == "warprag-ivf-adaptive"
+    from app.live import CHAT_ENGINES, IVF_ENGINES
+    assert "warprag-ivf-adaptive" in CHAT_ENGINES and set(IVF_ENGINES) <= set(CHAT_ENGINES)
 
 
 # ------------------------------------------------------------------ plain-script runner

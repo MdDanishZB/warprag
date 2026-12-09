@@ -54,6 +54,10 @@ footer {{ display: none !important; }}
   border-radius: 6px; font-size: 15px; color:{INK}; }}
 .wr-takeaway::before {{ content:"Takeaway  "; font-weight:700; color:{GOOD}; }}
 .wr-note {{ font-size: 12.5px; color:{MUTED}; }}
+.wr-cite {{ background:#e8eefc; color:{ACCENT}; border-radius:4px; padding:0 3px; font-weight:700; }}
+.wr-sources {{ list-style:none; margin:10px 0 0; padding:8px 0 0; border-top:1px solid {LINE}; font-size:12.5px;
+  color:{MUTED}; display:flex; flex-wrap:wrap; gap:4px 14px; }}
+.wr-sources li.used {{ color:{INK}; font-weight:700; }}
 .wr-ok {{ font-size: 13px; color:{GOOD}; border-left: 3px solid {GOOD}; padding: 4px 10px; }}
 
 /* stat cards */
@@ -196,12 +200,31 @@ def passages_html(passages: list[dict], exact_ids: set | None = None, show_rank:
         rank = f"[{i}] " if show_rank else ""
         text = p.get("text", "")
         text = text if len(text) <= 360 else text[:360].rsplit(" ", 1)[0] + " …"
+        where = f'{esc(p["where"])} · ' if p.get("where") else ""
         out.append(f'<div class="{cls}"><div class="h"><span>{rank}{esc(p.get("title", ""))}</span>{mark}'
-                   f'<span class="wr-note">distance {p.get("distance", 0):.3f}</span></div>'
+                   f'<span class="wr-note">{where}distance {p.get("distance", 0):.3f}</span></div>'
                    f'<div class="b">{esc(text)}</div>'
                    f'<div class="wr-sim"><div style="width:{100 * sim:.0f}%"></div></div></div>')
     return "".join(out)
 
 
-def answer_html(question: str, answer: str) -> str:
-    return f'<div class="wr-answer"><div class="q">Q: {esc(question)}</div>{esc(answer)}</div>'
+def cited(answer: str, n_sources: int) -> set[int]:
+    """Source numbers the answer cites as [n] (only 1..n_sources)."""
+    import re
+    return {int(m) for m in re.findall(r"\[(\d+)\]", answer or "") if 1 <= int(m) <= n_sources}
+
+
+def answer_html(question: str, answer: str, sources: list[dict] | None = None) -> str:
+    """The answer card. With sources (the retrieved passages, in prompt order), citations [n] are
+    highlighted and a numbered source list follows; the cited sources are marked."""
+    import re
+    body = esc(answer)
+    src = ""
+    if sources:
+        used = cited(answer, len(sources))
+        body = re.sub(r"\[(\d+)\]", lambda m: (f'<span class="wr-cite">[{m.group(1)}]</span>'
+                                                 if 1 <= int(m.group(1)) <= len(sources) else m.group(0)), body)
+        items = "".join(f'<li class="{"used" if i in used else ""}">[{i}] {esc(p.get("title", ""))}</li>'
+                        for i, p in enumerate(sources, 1))
+        src = f'<ol class="wr-sources">{items}</ol>'
+    return f'<div class="wr-answer"><div class="q">Q: {esc(question)}</div>{body}{src}</div>'
