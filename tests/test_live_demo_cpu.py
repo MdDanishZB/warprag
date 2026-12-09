@@ -934,6 +934,81 @@ def test_offline_ask_stream_replays_the_recording():
     assert evs[-1]["answer"] == chat["q"]["answer"] and all(e.get("replayed") for e in evs)
 
 
+# ------------------------------------------------------------------ UI-3: animated decision + semantic map
+def _layout(G=20, N=200):
+    from app import semantic_map as M
+    rng = np.random.default_rng(3)
+    C = rng.normal(size=(G, 16)).astype(np.float32)
+    lo = _list_of()[:N] % G
+    return M.build_layout(C, lo, np.bincount(lo, minlength=G), sample=50)
+
+
+def _close(a: dict, b: dict) -> bool:
+    return a.keys() == b.keys() and all(len(a[k]) == len(b[k]) and all(abs(u - v) <= 1 for u, v in zip(a[k], b[k]))
+                                        for k in a)
+
+
+def test_semantic_map_layout():
+    from app import semantic_map as M
+    lay = _layout()
+    assert lay["cxy"].shape == (20, 2) and lay["pxy"].shape == (200, 2) and len(lay["sample"]) == 50
+    assert lay["cxy"].min() >= M.MARGIN - 1e-6 and lay["cxy"].max() <= 1 - M.MARGIN + 1e-6
+    d = np.linalg.norm(lay["pxy"] - lay["cxy"][_list_of()[:200] % 20], axis=1)
+    assert d.max() <= 0.04                                    # every passage sits on its own group's island
+    again = _layout()
+    assert np.allclose(again["pxy"], lay["pxy"])               # same passage, same place
+    star = M.query_xy(lay["cxy"], [4, 9, 1], [1.0, 3.0, 3.5])
+    assert np.linalg.norm(np.array(star) - lay["cxy"][4]) < 0.02   # lands at the clearly nearest group
+    bg = M.layout_payload(lay)
+    assert len(bg["c"]) == 40 and len(bg["p"]) == 100 and all(0 <= v <= M.GRID for v in bg["c"] + bg["p"])
+
+
+def test_map_query_and_snapshot_roundtrip():
+    from app import semantic_map as M
+    lay = _layout()
+    x = _x()
+    x["probes"] = list(range(8))
+    x.update(passages={"adaptive": [{"id": 3}, {"id": 150}], "exact": [{"id": 3}]}, exact_ids=[3])
+    q = M.query_payload(lay, x, [0.5, 0.5])
+    assert q["found"][0][2] == 1 and q["found"][1][2] == 0 and q["m"] == x["m_kernel"] and q["star"] == [500, 500]
+    back = M.layout_from_json(M.layout_to_json(lay, [3, 150]))
+    assert _close(M.layout_payload(back), M.layout_payload(lay))        # 4-decimal JSON: within one grid step
+    assert _close({"f": sum(M.query_payload(back, x, [0.5, 0.5])["found"], [])}, {"f": sum(q["found"], [])})
+
+
+def test_decision_and_map_payloads():
+    from app import widgets as W
+    x = _x()
+    x["lat_adaptive_ms"] = 1.7
+    d = W.decision_payload(x)
+    assert d["m"] == x["m_kernel"] and d["vp"] == x["vectors_plain"] and d["pred"][:2] == [None, None]
+    assert len(d["sizes"]) == len(d["true"]) == d["P"] and len(d["score"]) == d["P"] - d["p1"] + 1
+    assert W.map_payload(None, {"star": [1, 2]}) is None
+    assert W.map_payload({"c": [], "p": [], "pg": []}, None) == {"bg": {"c": [], "p": [], "pg": []}, "q": None}
+    assert {"decision", "map"} <= set(W.KINDS)
+
+
+def test_offline_map_background():
+    import json
+    from app import semantic_map as M
+    from app.live import Replay
+    from app.results import Saved
+    lay = _layout()
+    old = os.environ.get("WARPRAG_RESULTS")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "demo").mkdir()
+        os.environ["WARPRAG_RESULTS"] = tmp
+        try:
+            assert Replay(Saved("sift1m")).map_background() is None
+            (Path(tmp) / "demo" / "map_layout.json").write_text(json.dumps(M.layout_to_json(lay, [])))
+            assert _close(Replay(Saved("sift1m")).map_background(), M.layout_payload(lay))
+        finally:
+            if old is None:
+                os.environ.pop("WARPRAG_RESULTS", None)
+            else:
+                os.environ["WARPRAG_RESULTS"] = old
+
+
 # ------------------------------------------------------------------ plain-script runner
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

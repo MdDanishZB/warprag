@@ -459,7 +459,33 @@ class LiveLab:
 
         x["passages"] = {"adaptive": passages(I, D), "plain": passages(Ip, Dp), "exact": passages(Ie, De)}
         x["exact_ids"] = [int(i) for i in exact_ids[:show]]
+        try:  # where the question lands on the map (Try adaptive search); the explanation never depends on it
+            from app import semantic_map as M
+            lay = self.map_layout()
+            x["map"] = M.query_payload(lay, x, M.query_xy(lay["cxy"], probes, _ids(ctx.dc)[0]))
+        except Exception as e:  # noqa: BLE001
+            x["map"] = None
+            print(f"map position skipped ({type(e).__name__}: {e})")
         return x
+
+    @gpu_locked
+    def map_layout(self) -> dict:
+        """The semantic map of this session's IVF index (app/semantic_map.py), built once (~2 s)."""
+        if getattr(self, "_map", None) is None:
+            from app import semantic_map as M
+
+            base = self.rag.engine("warprag-ivf-adaptive").base
+            sizes = np.diff(_ids(base.list_off))
+            self._map = M.build_layout(_ids(base.centroids), self._list_of("warprag-ivf-adaptive"), sizes)
+        return self._map
+
+    def map_background(self) -> dict | None:
+        from app import semantic_map as M
+        try:
+            return M.layout_payload(self.map_layout())
+        except Exception as e:  # noqa: BLE001 - the map is extra; the explorer works without it
+            print(f"semantic map unavailable ({type(e).__name__}: {e})")
+            return None
 
 
     # ---------------------------------------------------------------- 6 · your documents (knowledge base 2)
@@ -629,6 +655,7 @@ class Replay:
         self.qmeta = saved.snapshot("questions.json") or {}
         self.n = int(self.qmeta.get("n_passages", 0))
         self.expl = saved.snapshot("explain_cache.json") or {}  # {question: {"lams": [...], "runs": [...]}}
+        self.map_json = saved.snapshot("map_layout.json")
 
     def available(self) -> bool:
         return bool(self.chat or self.race_data)
@@ -719,6 +746,12 @@ class Replay:
         lams = sorted({float(r["lam"]) for c in self.expl.values() for r in c.get("runs", [])}, reverse=True)
         return {"lams": lams, "lam95": first.get("lam95", lams[len(lams) // 2] if lams else 5e-5),
                 "plain_nprobe": first.get("plain_nprobe", 32)}
+
+    def map_background(self) -> dict | None:
+        if not self.map_json:
+            return None
+        from app import semantic_map as M
+        return M.layout_payload(M.layout_from_json(self.map_json))
 
     def explain(self, question: str, lam: float | None = None, k: int = 10, show: int = 5) -> dict:
         c = self.expl.get(question)

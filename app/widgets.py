@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent / "static"
-KINDS = ("pulse", "pipeline")  # grows phase by phase: decision, smplayer, race, crowd, map
+KINDS = ("pulse", "pipeline", "decision", "map")  # grows phase by phase: smplayer, race, crowd
 
 
 def head() -> str:
@@ -103,3 +103,20 @@ def pipeline_payload(s: dict, engine_label: str = "") -> dict:
             "engine": engine_label, "groups": groups, "found": found,
             "words": len((s.get("answer") or "").split()), "gen_off": bool(s.get("gen_off")),
             "replayed": bool(s.get("replayed"))}
+
+
+# ---------------------------------------------------------------- Try adaptive search: decision + map
+def decision_payload(x: dict) -> dict:
+    """The adaptive decision for one question (app.explain.build + LiveLab.explain), for the slow-motion replay."""
+    return {"P": x["P"], "p1": x["p1"], "m": x["m_kernel"], "oracle": x["m_oracle"], "beyond": x["oracle_beyond"],
+            "nprobe": x["plain_nprobe"], "sizes": x["sizes"], "pred": x["pred"], "true": x["true"],
+            "score": x["score"], "va": x["vectors_adaptive"], "vp": x["vectors_plain"], "saved": x["vectors_saved"],
+            "rec_a": x["recall_adaptive"], "rec_p": x["recall_plain"], "k": x["k"], "match": x["decision_matches"],
+            "lam": x["lam"], "ms": x.get("lat_adaptive_ms")}
+
+
+def map_payload(background: dict | None, query: dict | None) -> dict | None:
+    """Background islands + one question on them; None when there is no map to draw."""
+    if not background:
+        return None
+    return {"bg": background, "q": query}

@@ -440,7 +440,12 @@ def build_app(lab, saved: Saved):
                                          "cheaper vectors = more groups)")
                 ex_check = gr.HTML()
                 ex_cards = gr.HTML(T.note("Pick or type a question and press <b>Explain the search</b>."))
-                ex_plot = gr.Plot(show_label=False)
+                bg = lab.map_background() if hasattr(lab, "map_background") else None
+                with gr.Row(equal_height=True):
+                    with gr.Column(scale=3, min_width=420):
+                        ex_dec = W.widget("decision", height=450)
+                    with gr.Column(scale=2, min_width=300):
+                        ex_map = W.widget("map", height=450, value=W.map_payload(bg, None))
                 ex_story = gr.HTML()
                 with gr.Row():
                     with gr.Column():
@@ -452,30 +457,34 @@ def build_app(lab, saved: Saved):
                     with gr.Column():
                         gr.HTML("<h4 style='margin:0'>Exact search (truth)</h4>")
                         ex_ex = gr.HTML()
+                with gr.Accordion("Details: the same decision as a chart", open=False):
+                    ex_plot = gr.Plot(show_label=False)
 
                 def on_explain(q, eff):
+                    keep = gr.update()
                     if not q:
-                        return "", T.note("Pick or type a question."), None, "", "", "", ""
+                        return "", T.note("Pick or type a question."), keep, keep, None, "", "", "", ""
                     lam = lams[min(max(int(eff), 1), len(lams)) - 1] if lams else None
                     try:
                         x = lab.explain(q, lam)
                     except KeyError as e:
-                        return "", T.note(str(e)), None, "", "", "", ""
+                        return "", T.note(str(e)), keep, keep, None, "", "", "", ""
                     except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
-                        return "", T.note(f"The GPU search failed ({type(e).__name__}: {T.esc(str(e))[:200]})."), \
-                            None, "", "", "", ""
+                        return ("", T.note(f"The GPU search failed ({type(e).__name__}: {T.esc(str(e))[:200]})."),
+                                keep, keep, None, "", "", "", "")
                     ex_ids = set(x["exact_ids"])
                     pas = x["passages"]
                     gr.Info(f"Adaptive IVF scanned {x['m_kernel']} of {x['P']} groups: "
                             f"{_pct(max(x['vectors_saved'], 0))} fewer vectors than normal IVF "
                             f"({x['plain_nprobe']} groups).")
-                    return (explorer_check(x), explorer_cards(x), C.adaptive_explain(x), explorer_story(x),
+                    return (explorer_check(x), explorer_cards(x), W.payload(W.decision_payload(x)),
+                            W.payload(W.map_payload(bg, x.get("map"))), C.adaptive_explain(x), explorer_story(x),
                             T.passages_html(_with_group(pas["adaptive"]), exact_ids=ex_ids),
                             T.passages_html(_with_group(pas["plain"]), exact_ids=ex_ids),
                             T.passages_html(_with_group(pas["exact"])))
 
-                ex_out = [ex_check, ex_cards, ex_plot, ex_story, ex_ad, ex_pl, ex_ex]
-                ex_run = staged(on_explain, 7, 1, "Running round 1, the model and round 2 on the GPU …")
+                ex_out = [ex_check, ex_cards, ex_dec, ex_map, ex_plot, ex_story, ex_ad, ex_pl, ex_ex]
+                ex_run = staged(on_explain, 9, 1, "Running round 1, the model and round 2 on the GPU …")
                 ex_go.click(ex_run, [ex_q, ex_eff], ex_out)
                 ex_q.input(ex_run, [ex_q, ex_eff], ex_out)
                 ex_eff.release(ex_run, [ex_q, ex_eff], ex_out)

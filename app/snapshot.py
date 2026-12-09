@@ -8,6 +8,7 @@ Writes results/demo/:
     chat_cache.json      Ask WarpRAG: answer, and per engine the passages, search time and inspection
                          (exact-search marks, IVF group per passage) for the demo questions
     explain_cache.json   Try adaptive search: the explorer for a few questions at several λ values
+    map_layout.json      the semantic map's background (IVF groups as islands) for those runs
     race.json            both benchmark races on the corpus
     timeline_live_*.csv  SM timelines of the scan on the corpus (balanced and skewed index)
     list_sizes_live_*.csv
@@ -118,6 +119,8 @@ def main() -> None:
         expl[q] = {"lam95": d["lam95"], "plain_nprobe": d["plain_nprobe"], "runs": runs}
         print(f"  explorer cached: {q} (budgets {[r['m_kernel'] for r in runs]})", flush=True)
     (out / "explain_cache.json").write_text(json.dumps(expl, indent=1))
+    from app import semantic_map as M
+    (out / "map_layout.json").write_text(json.dumps(M.layout_to_json(lab.map_layout(), [])))
 
     # 3. races
     race = {"note": f"{lab.n:,} passages × {lab.dim}-d, {lab.label().split(' · ')[0]}"}

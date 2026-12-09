@@ -166,3 +166,15 @@ def test_ask_stream_stages_match_ask(lab, engine):
     ref = lab.ask(q, engine, 5, generate=False)
     assert [p["id"] for p in evs[1]["passages"]] == [p["id"] for p in ref["passages"]]
     assert evs[1]["search_ms"] > 0 and "error" not in evs[1]["inspect"]
+
+
+@needs_corpus
+def test_semantic_map_on_the_real_index(lab):
+    """The map is built from this session's index and a real question lands on it."""
+    lay = lab.map_layout()
+    n_groups = lab.rag.engine("warprag-ivf-adaptive").base.nlist
+    assert lay["cxy"].shape == (n_groups, 2) and lay["pxy"].shape[0] == lab.n
+    x = lab.explain("What causes the seasons on Earth?")
+    q = x["map"]
+    assert q is not None and all(0 <= v <= 1000 for v in q["star"]) and q["m"] == x["m_kernel"]
+    assert len(q["found"]) == len(x["passages"]["adaptive"])

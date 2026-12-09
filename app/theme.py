@@ -177,6 +177,14 @@ button[role="tab"] {{ font-size: 15.5px !important; font-weight: 600 !important;
 .wr-pl-split .lbl {{ font-size: 14px; color: #cfdaea; margin-top: 8px; }}
 @media (max-width: 800px) {{ .wr-pl {{ flex-direction: column; }} .wr-pl-c {{ display: none; }} }}
 
+/* replay / speed controls on animated widgets */
+.wr-ctrl {{ display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; color: #9fb3cf; }}
+.wr-ctrl button {{ background: rgba(255,255,255,.06); color: #e6edf7; border: 1px solid rgba(255,255,255,.18);
+  border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; }}
+.wr-ctrl button:hover {{ background: rgba(94,234,212,.15); }}
+.wr-ctrl button.on {{ border-color: #5eead4; color: #5eead4; }}
+.wr-ctrl span {{ margin-left: 8px; }}
+
 /* "the GPU is working" placeholder while a handler runs */
 @keyframes wr-shimmer {{ from {{ background-position: -400px 0; }} to {{ background-position: 400px 0; }} }}
 .wr-working {{ display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-radius: 12px;
