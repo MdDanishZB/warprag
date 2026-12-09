@@ -6,9 +6,14 @@ Both expose the same methods, so every tab works in both modes:
 The live corpus is the RAG one: ~100k Simple-Wikipedia passages, 384-d embeddings
 (rag/build_corpus.py, rag/embed.py). Queries for the race and the recall curve are
 corpus vectors with small noise added (seeded), so every engine answers the same set.
+
+Every GPU call of LiveLab holds one re-entrant lock (LiveLab.gpu, see gpu_locked), so tabs and
+users sharing the dashboard never run on the GPU at the same time or overwrite each other's state.
 """
 from __future__ import annotations
 
+import functools
+import threading
 import time
 
 import numpy as np
@@ -43,12 +48,27 @@ def _ids(a) -> np.ndarray:
     return np.asarray(to_numpy(a))
 
 
+def gpu_locked(fn):
+    """Run a LiveLab method while holding the lab's GPU lock.
+
+    Gradio's queue limits concurrency per event, not per GPU: two tabs (or two phones) can call the lab
+    at the same time, and engines keep per-call state (AdaptiveIVF.last_m, last_profile, timelines).
+    One re-entrant lock for every GPU call keeps one request's state from leaking into another's.
+    Not for generators: a generator may be resumed on another thread, so it takes the lock per step."""
+    @functools.wraps(fn)
+    def run(self, *args, **kwargs):
+        with self.gpu:
+            return fn(self, *args, **kwargs)
+    return run
+
+
 class LiveLab:
     live = True
 
     def __init__(self, use_llm: bool = True):
         from rag.pipeline import RAGPipeline
 
+        self.gpu = threading.RLock()  # see gpu_locked; also taken by other GPU users of this lab
         self.rag = RAGPipeline(use_llm=use_llm)
         self.n = len(self.rag.passages)
         self.dim = int(self.rag.emb.shape[1])
@@ -84,6 +104,7 @@ class LiveLab:
         return [{**self.rag.passages[int(i)], "distance": float(d)} for i, d in zip(ids, ds) if i >= 0]
 
     # ---------------------------------------------------------------- 1 · ask
+    @gpu_locked
     def ask(self, question: str, engine: str, k: int = 5, generate: bool = True) -> dict:
         r = self.rag.retrieve(question, engine, k)
         if generate and self.rag.generator is not None:
@@ -94,6 +115,7 @@ class LiveLab:
         r["n_passages"], r["engine"] = self.n, engine
         return r
 
+    @gpu_locked
     def compare(self, question: str, k: int = 5) -> list[dict]:
         from baselines.common import to_device
         from rag.embed import embed_query
@@ -108,6 +130,7 @@ class LiveLab:
         return rows
 
     # ---------------------------------------------------------------- shared query set
+    @gpu_locked
     def queries(self) -> np.ndarray:
         if self._q is None:
             rng = np.random.default_rng(7)
@@ -116,6 +139,7 @@ class LiveLab:
             self._q = (q / np.linalg.norm(q, axis=1, keepdims=True)).astype(np.float32)
         return self._q
 
+    @gpu_locked
     def ground_truth(self, k: int = 10) -> np.ndarray:
         if self._gt is None:
             from baselines.common import to_device
@@ -126,6 +150,7 @@ class LiveLab:
         return self._gt
 
     # ---------------------------------------------------------------- 2 · race
+    @gpu_locked
     def _race_engine(self, name: str):
         if name in self.rag.engines:
             return self.rag.engines[name]
@@ -145,48 +170,50 @@ class LiveLab:
         return self._race_engines[name]
 
     def race(self, kind: str):
-        """Generator of (rows so far, status, total). kind: 'throughput' or 'latency'."""
-        from baselines.common import to_device
-        from bench.ground_truth import recall_at_k
-
-        Q, gt, k = self.queries(), self.ground_truth(), 10
+        """Generator of (rows so far, status, total). kind: 'throughput' or 'latency'.
+        Each engine is measured under the GPU lock; the lock is released before every yield."""
+        Q, gt = self.queries(), self.ground_truth()
         names = list(RACE_ORDER)
         rows: list[dict] = []
         for name in names:
             yield rows, f"Measuring **{name}** …", len(names)
             try:
-                s = self._race_engine(name)
-                if hasattr(s, "set_nprobe"):
-                    s.set_nprobe(IVF_NPROBE)
+                rows.append(self._race_one(name, kind, Q, gt))
             except Exception as e:  # e.g. FAISS missing
                 yield rows, f"Skipped {name}: {e}", len(names)
-                continue
-            cpu = s.device != "cuda"
-            nq = CPU_QUERIES if cpu else RACE_QUERIES
-            Qd = Q[:nq] if cpu else to_device(Q[:nq])
-            if kind == "throughput":
-                def run():
-                    out = []
-                    for i in range(0, nq, RACE_BATCH):
-                        out.append(_ids(s.search(Qd[i:i + RACE_BATCH], k)[1]))
-                    return np.concatenate(out)
-                I = run()
-                ms = float(np.median(_wall_ms(run, 2 if cpu else 5)))
-                rows.append({"method": name, "qps": nq / (ms / 1e3), "recall10": recall_at_k(I, gt[:nq], k),
-                             "n_queries": nq, "batch": RACE_BATCH})
-            else:
-                calls = CPU_LAT_CALLS if cpu else LAT_CALLS
-                for i in range(3):
-                    s.search(Qd[i:i + 1], k)
-                ms = []
-                for i in range(calls):
-                    ms.append(_wall_ms(lambda: s.search(Qd[i % nq:i % nq + 1], k), 1)[0])
-                ms = np.asarray(ms)
-                rows.append({"method": name, "lat_p50_ms": float(np.percentile(ms, 50)),
-                             "lat_p99_ms": float(np.percentile(ms, 99)), "calls": calls})
         yield rows, f"Done: {len(rows)} engines, {self.n:,} passages, {self.dim}-d vectors.", len(names)
 
+    @gpu_locked
+    def _race_one(self, name: str, kind: str, Q: np.ndarray, gt: np.ndarray, k: int = 10) -> dict:
+        """One engine's row of the race (throughput or latency)."""
+        from baselines.common import to_device
+        from bench.ground_truth import recall_at_k
+
+        s = self._race_engine(name)
+        if hasattr(s, "set_nprobe"):
+            s.set_nprobe(IVF_NPROBE)
+        cpu = s.device != "cuda"
+        nq = CPU_QUERIES if cpu else RACE_QUERIES
+        Qd = Q[:nq] if cpu else to_device(Q[:nq])
+        if kind == "throughput":
+            def run():
+                out = []
+                for i in range(0, nq, RACE_BATCH):
+                    out.append(_ids(s.search(Qd[i:i + RACE_BATCH], k)[1]))
+                return np.concatenate(out)
+            I = run()
+            ms = float(np.median(_wall_ms(run, 2 if cpu else 5)))
+            return {"method": name, "qps": nq / (ms / 1e3), "recall10": recall_at_k(I, gt[:nq], k),
+                    "n_queries": nq, "batch": RACE_BATCH}
+        calls = CPU_LAT_CALLS if cpu else LAT_CALLS
+        for i in range(3):
+            s.search(Qd[i:i + 1], k)
+        ms = np.asarray([_wall_ms(lambda: s.search(Qd[i % nq:i % nq + 1], k), 1)[0] for i in range(calls)])
+        return {"method": name, "lat_p50_ms": float(np.percentile(ms, 50)),
+                "lat_p99_ms": float(np.percentile(ms, 99)), "calls": calls}
+
     # ---------------------------------------------------------------- 3 · SM timeline
+    @gpu_locked
     def _ivf(self, clustering: str):
         if clustering not in self._ivf_variants:
             from engine.ivf import CudaIVF
@@ -196,6 +223,7 @@ class LiveLab:
             self._ivf_variants[clustering] = s
         return self._ivf_variants[clustering]
 
+    @gpu_locked
     def timeline(self, clustering: str, batch: int = 64) -> dict:
         from baselines.common import to_device
         from instrument.timeline import to_frame
@@ -211,6 +239,7 @@ class LiveLab:
         return out
 
     # ---------------------------------------------------------------- 4 · speed vs accuracy
+    @gpu_locked
     def quality(self, question: str, nprobe: int, k: int = 5, generate: bool = True) -> dict:
         from baselines.common import to_device
         from rag.embed import embed_query
@@ -229,6 +258,7 @@ class LiveLab:
             r["answer"], r["generate_ms"] = self.rag.generator.answer(question, got)
         return r
 
+    @gpu_locked
     def recall_curve(self) -> pd.DataFrame:
         if self._curve is None:
             from baselines.common import to_device
