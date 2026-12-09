@@ -301,14 +301,13 @@ computed from the CSVs, so a re-run updates the whole dashboard.
 
 | Tab | What it shows |
 |---|---|
-| Overview | the headline results as cards, and the RAG pipeline with ms per stage |
-| Ask WarpRAG | a question answered from Wikipedia; engine toggle; an Amdahl bar showing how small the search slice is; every engine on the same question |
+| Ask WarpRAG | a question answered from Wikipedia with numbered, cited sources; engine toggle (incl. adaptive IVF); per passage: also in exact search?, which IVF group; an Amdahl bar; every engine on the same question |
+| Try adaptive search | any question through adaptive IVF, live: predicted vs true neighbours per group, the budget, the exact-search oracle, vectors avoided vs normal IVF, and a check that the explanation matches the GPU kernel's decision; λ slider |
+| Your documents | a preloaded book library (`python -m rag.library build`) or a live upload (PDF/TXT/MD), searched exactly on the GPU; answers cite book and page |
 | Benchmark race | CPU vs PyTorch vs FAISS vs our kernels on the RAG corpus, bars streaming in as each engine finishes; the full SIFT1M charts below |
 | Inside the GPU | naive vs chunked SM timelines with a time-cursor slider and the idle tail shaded (saved SIFT1M or live on the corpus) |
-| Speed vs accuracy | one nprobe knob: recall gauge, exact vs IVF passages with ✓/✗, the answer, and the recall curve over 512 queries |
 | Adaptive IVF | Contribution C: equal-recall cards and table, a λ knob over the recall/throughput curve, lists per question, time per stage, the round-2 SM timeline; Wikipedia corpus or SIFT1M |
-| Scale | 1M / 5M / 10M: latency, throughput, build time, memory against the T4's 16 GB |
-| Under the hood | fused-kernel step-through, a load-balancing simulator fed with the real list sizes, the roofline, and the syllabus map |
+| Many users (router) | 1–4,096 simulated users (SQuAD test questions) as one GPU batch; both engines run, the router picks normal or adaptive IVF from a measured sweep (`python -m bench.router_sweep`) |
 
 **Modes.**
 - **Live** (`python -m app.dashboard --share`, Kaggle T4): everything runs on the GPU. Add `--no-llm` if memory is tight.

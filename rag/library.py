@@ -6,8 +6,8 @@
 The Wikipedia corpus (knowledge base 1) keeps every engine, including adaptive IVF. This one is separate:
 documents are split into ~150-word passages that remember their page, embedded with the same MiniLM model,
 and searched with WarpRAG's fused exact kernel. At a few thousand passages exact search takes well under a
-millisecond, faster than IVF's fixed costs, so IVF would only lose recall here (see the Scale tab: IVF pays
-off at scale). Adaptive IVF is not offered: its model is trained for the Wikipedia index.
+millisecond, faster than IVF's fixed costs, so IVF would only lose recall here (our scale results: IVF pays
+off at millions of vectors). Adaptive IVF is not offered: its model is trained for the Wikipedia index.
 
 Two uses:
     library   books indexed once with `build` (text extraction of 2,000 pages takes a while), loaded at start-up

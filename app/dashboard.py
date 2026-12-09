@@ -4,10 +4,9 @@
     python -m app.dashboard --share --no-llm   # live, retrieval only (saves GPU memory)
     python -m app.dashboard --offline          # no GPU: saved results + results/demo snapshot
 
-Eleven tabs in presentation order: Overview, Ask WarpRAG, Try adaptive search (live explorer), Your documents,
-Benchmark race, Inside the GPU,
-Speed vs accuracy, Adaptive IVF (Contribution C), Many users (router), Scale, Under the hood. Every chart can be drawn from saved files, so the
-offline mode is a complete backup for presentation day.
+Seven tabs in presentation order: Ask WarpRAG, Try adaptive search (live explorer), Your documents,
+Benchmark race, Inside the GPU, Adaptive IVF (Contribution C), Many users (router). Charts from saved
+results need no GPU (--offline); the live tabs replay a recorded snapshot (app/snapshot.py) where one exists.
 """
 from __future__ import annotations
 
@@ -24,77 +23,14 @@ import numpy as np  # noqa: E402
 from app import charts as C  # noqa: E402
 from app import diagrams as G  # noqa: E402
 from app import theme as T  # noqa: E402
-from app.results import (ADAPTIVE_DATASETS, Saved, adaptive_headline, expected_index_gb,  # noqa: E402
+from app.results import (ADAPTIVE_DATASETS, Saved, adaptive_headline,  # noqa: E402
                          load_adaptive, matched_recall)
 
-NPROBE_CHOICES = ["1", "2", "4", "8", "16", "32", "64"]
 QUESTION_MAX = 300  # characters kept from a typed question
 
 
 def _pct(x: float) -> str:
     return f"{100 * x:.0f}%"
-
-
-# ---------------------------------------------------------------- tab 0: overview
-def overview_cards(h: dict, ah: dict | None = None) -> str:
-    items = []
-    if "fused_speedup_b1" in h:
-        items.append(T.stat_card(f"{h['fused_speedup_b1']:.2f}×", "faster single-query exact search: our <b>fused "
-                                 "distance + top-k</b> kernel vs our two-step kernel", "SIFT1M · 1M vectors · T4",
-                                 C.color("warprag-fused")))
-    if "ivf_graph_p50" in h:
-        gain = 1 - h["ivf_graph_p50"] / h["faiss_ivf_p50"]
-        items.append(T.stat_card(f"{h['ivf_graph_p50']:.2f}", f"per query with our <b>IVF + CUDA Graph</b>: "
-                                 f"{_pct(gain)} faster than FAISS ({h['faiss_ivf_p50']:.2f} ms)",
-                                 "SIFT1M · nprobe 16 · p50", C.color("warprag-ivf-naive"), "ms"))
-    if "sm_busy_chunked" in h:
-        items.append(T.stat_card(f"{_pct(h['sm_busy_naive'])} → {_pct(h['sm_busy_chunked'])}",
-                                 "of the GPU's 40 SMs kept busy by our <b>load-balanced chunked scan</b> "
-                                 "(skewed index)", "measured with per-block SM timestamps",
-                                 C.color("warprag-ivf-chunked")))
-    if "ours_vs_cpu" in h:
-        items.append(T.stat_card(f"{h['ours_vs_cpu']:.0f}×", f"more queries/s than the best CPU exact search "
-                                 f"(FAISS, 4 cores) — our own kernel, no libraries", "SIFT1M · batch 4096",
-                                 C.color("faiss-flat-cpu")))
-    if "recall_gap" in h:
-        items.append(T.stat_card(f"±{h['recall_gap']:.3f}", f"recall difference vs FAISS IVF at every nprobe; "
-                                 f"{h.get('ivf_vs_faiss_qps', 0):.2f}× its throughput", "same nlist, same training set",
-                                 C.color("faiss-ivf-gpu")))
-    if "scale_gap" in h:
-        items.append(T.stat_card(f"{h['scale_gap']:.0f}×", f"faster with IVF than exact search at "
-                                 f"{h['scale_n'] / 1e6:.0f}M vectors — the gap grows with the data",
-                                 "synthetic 128-d · batch 1", T.ACCENT))
-    if ah and "speedup" in ah:
-        items.append(T.stat_card(f"+{_pct(ah['speedup'] - 1)}", f"more queries/s at the same recall "
-                                 f"({ah['gain_recall']:.2f}): a <b>learned model gives each question its own nprobe</b>",
-                                 f"{ah['label'].split(' (')[0]} · batch {ah['batch']:,}",
-                                 C.color("warprag-ivf-adaptive")))
-    return T.cards(items, cols=3) if items else T.note("No saved results found in results/sift1m.")
-
-
-def pipeline_strip(p: dict | None) -> str:
-    if not p:
-        return T.pipeline([("question", "?"), ("embed", "–"), ("GPU vector search", "–"), ("LLM answer", "–")], hot=2)
-    n = p.get("n_passages", 0)
-    return (T.pipeline([("question", "1 sentence"), ("embed (MiniLM)", T.fmt_ms(p["embed_ms"])),
-                        (f"GPU search · {n:,} passages", T.fmt_ms(p["search_ms"])),
-                        ("LLM answer (Qwen 0.5B)", T.fmt_ms(p["generate_ms"]) if p.get("generate_ms") else "off")],
-                       hot=2))
-
-
-GUIDE = """<ol class="wr-guide">
-<li><b>Ask WarpRAG</b>: a real question answered from Wikipedia; watch how small the search slice is.</li>
-<li><b>Try adaptive search</b>: your question, live: which groups the model scans and why, vs normal IVF and exact search.</li>
-<li><b>Your documents</b>: ask your own books (indexed before the talk) or a file you upload now; answers cite the page.</li>
-<li><b>Benchmark race</b>: CPU vs PyTorch vs FAISS vs our CUDA kernels on the same data, live.</li>
-<li><b>Inside the GPU</b>: which SM ran which block, and when: why load balancing matters.</li>
-<li><b>Speed vs accuracy</b>: turn one knob (nprobe) and see recall, time and the answer change.</li>
-<li><b>Adaptive IVF</b>: a small learned model decides, per question, how many groups are worth searching.</li>
-<li><b>Many users (router)</b>: 1 to 4,096 simulated users at once on the GPU; the router picks normal or adaptive IVF from measurements.</li>
-<li><b>Scale</b>: 1M → 10M vectors.</li>
-<li><b>Under the hood</b>: how the kernels work, step by step, and which syllabus unit each uses.</li>
-</ol>"""
-
 
 
 # ---------------------------------------------------------------- tab 1: ask (retrieval inspection)
@@ -259,7 +195,7 @@ def kb_answer(question: str, r: dict) -> tuple[str, str, str]:
     head = (f'<div class="wr-big">Searched <b>{r["n_passages"]:,}</b> passages in <b>{T.fmt_ms(r["search_ms"])}</b> '
             f'with WarpRAG fused exact search</div>'
             '<div class="wr-caption">Exact search: every passage is compared, so nothing is missed. At this size '
-            'it is faster than IVF\'s fixed costs; IVF pays off at scale (Scale tab).</div>')
+            'it is faster than IVF\'s fixed costs; IVF pays off at millions of passages.</div>')
     ans = T.answer_html(question, r["answer"], r["passages"] if r.get("generate_ms") else None)
     return head, ans, T.passages_html(r["passages"])
 
@@ -311,31 +247,15 @@ C_ENGINE = {"plain": "warprag-ivf-chunked", "adaptive": "warprag-ivf-adaptive"}
 def build_app(lab, saved: Saved):
     import gradio as gr
 
-    h = saved.headlines()
-    G.set_measured(h.get("fused_speedup_b1"))
     live = bool(getattr(lab, "live", False))
     detail = lab.label() if lab is not None else saved.run_label()
     has_lab = lab is not None and (live or lab.available())
-    sc = saved.table("scale.csv")
-    if sc is not None:
-        sc["expected_gb"] = [expected_index_gb(n, 128, m) for n, m in zip(sc["n"], sc["method"])]
     cs = saved.table("cluster_sizes_balance.csv")
     adaptive = {ds: a for ds in ADAPTIVE_DATASETS if (a := load_adaptive(ds)) is not None}
     ah = {ds: adaptive_headline(a) for ds, a in adaptive.items()}
 
     with gr.Blocks(title="WarpRAG Performance Lab") as demo:
         gr.HTML(T.header(live, detail))
-
-        # ============================================================ 0 overview
-        with gr.Tab("Overview"):
-            gr.HTML(T.caption("<b>WarpRAG</b> finds the passages an AI assistant needs to answer a question. "
-                              "We wrote the search engine from scratch in CUDA and measured it against the "
-                              "industry standards (FAISS, PyTorch) on a Tesla T4."))
-            gr.HTML(pipeline_strip(h.get("pipeline")))
-            gr.HTML(overview_cards(h, next(iter(ah.values()), None)))
-            gr.HTML('<h3 style="margin:14px 0 4px">How to read this dashboard</h3>' + GUIDE)
-            gr.HTML(T.takeaway("Search over 100,000 passages takes about a millisecond on the GPU; the "
-                               "tabs show where that speed comes from and what it costs."))
 
         # ============================================================ 1 ask
         with gr.Tab("Ask WarpRAG"):
@@ -622,59 +542,6 @@ def build_app(lab, saved: Saved):
                                "skewed index. It costs a little extra work, so it pays off when lists are "
                                "uneven and batches are small."))
 
-        # ============================================================ 4 speed vs accuracy
-        with gr.Tab("Speed vs accuracy"):
-            gr.HTML(T.caption("IVF only searches the <b>nprobe</b> closest groups of passages instead of all of "
-                              "them. Fewer groups = faster, but it can miss the best passages. Compare the IVF "
-                              "result with the exact (search-everything) result."))
-            if not has_lab:
-                gr.HTML(T.note("Needs a GPU or a saved snapshot."))
-            else:
-                vq = lab.questions()
-                with gr.Row():
-                    qq = gr.Dropdown(vq, value=vq[0] if vq else None, allow_custom_value=live,
-                                     label="Question (pre-checked examples where nprobe matters)", scale=5)
-                    npr = gr.Radio(NPROBE_CHOICES, value="1", label="nprobe (groups searched)", scale=4)
-                    qgen = gr.Checkbox(value=True, label="generate answer", scale=1)
-                with gr.Row():
-                    gauge = gr.Plot(show_label=False, scale=2)
-                    curve = gr.Plot(show_label=False, scale=3)
-                q_info = gr.HTML()
-                q_answer = gr.HTML()
-                with gr.Row():
-                    with gr.Column():
-                        gr.HTML("<h4 style='margin:0'>Exact search (all passages)</h4>")
-                        q_exact = gr.HTML()
-                    with gr.Column():
-                        gr.HTML("<h4 style='margin:0'>IVF with this nprobe</h4>")
-                        q_ivf = gr.HTML()
-
-                def on_quality(q, p, g):
-                    if not q:
-                        return None, None, "", "", "", ""
-                    p = int(p)
-                    try:
-                        r = lab.quality(q, p, 5, bool(g))
-                    except KeyError as e:
-                        return None, None, T.note(str(e)), "", "", ""
-                    cur = lab.recall_curve()
-                    ex_ids = {x["id"] for x in r["exact"]}
-                    info = (f'<div class="wr-big">nprobe <b>{p}</b> · search <b>{T.fmt_ms(r["search_ms"])}</b> · '
-                            f'found <b>{round(r["recall"] * len(r["exact"]))}</b> of the {len(r["exact"])} exact '
-                            f'passages</div>')
-                    ans = T.answer_html(q, r["answer"]) if r.get("answer") else ""
-                    return (C.recall_gauge(r["recall"], p, len(r["exact"])),
-                            C.recall_curve(cur, p) if cur is not None else C.empty("no curve"),
-                            info, ans, T.passages_html(r["exact"]),
-                            T.passages_html(r["ivf"], exact_ids=ex_ids))
-
-                outs = [gauge, curve, q_info, q_answer, q_exact, q_ivf]
-                npr.change(on_quality, [qq, npr, qgen], outs)
-                qq.change(on_quality, [qq, npr, qgen], outs)
-                demo.load(on_quality, [qq, npr, qgen], outs)
-            gr.HTML(T.takeaway("One knob trades speed for accuracy. The curve is measured over hundreds of "
-                               "random queries, so the examples above are typical, not cherry-picked."))
-
         # ============================================================ 5 adaptive IVF (Contribution C)
         with gr.Tab("Adaptive IVF"):
             gr.HTML(T.caption("Normal IVF searches the same number of groups (<b>nprobe</b>) for every question, "
@@ -829,118 +696,7 @@ def build_app(lab, saved: Saved):
                                "adaptive IVF (it scans far fewer vectors). The router turns adaptive IVF's small-batch "
                                "weakness into a measured, workload-aware decision."))
 
-        # ============================================================ 6 scale
-        with gr.Tab("Scale"):
-            gr.HTML(T.caption("The same engines on 1, 5 and 10 million vectors. Exact search must read every "
-                              "vector, so its time grows with the data; IVF reads only a few lists."))
-            if sc is None:
-                gr.HTML(T.note("results/sift1m/scale.csv not found."))
-            else:
-                ok = sc[~sc["skipped"].astype(bool)]
-                top = ok[ok["n"] == ok["n"].max()].set_index("method")
-                nmax = int(ok["n"].max())
-                gr.HTML(T.cards([
-                    T.stat_card(f"{top.loc['warprag-fused', 'lat_p50_ms']:.1f}", f"exact search, one query, "
-                                f"{nmax / 1e6:.0f}M vectors", "WarpRAG fused · p50", C.color("warprag-fused"), "ms"),
-                    T.stat_card(f"{top.loc['warprag-ivf', 'lat_p50_ms']:.2f}", f"IVF search, one query, "
-                                f"{nmax / 1e6:.0f}M vectors", "nlist 4096 · nprobe 16", C.color("warprag-ivf-naive"), "ms"),
-                    T.stat_card(f"{nmax * 128 * 4 / 1e9:.1f}", f"GB of vectors at {nmax / 1e6:.0f}M × 128 floats: "
-                                f"fits in the T4's 16 GB", "plus norms and ids", T.ACCENT, "GB"),
-                    T.stat_card(f"{(nmax * 128 * 4 / 1e9) / (top.loc['warprag-fused', 'lat_p50_ms'] / 1e3):.0f}",
-                                "GB/s streamed by the fused kernel at 10M (T4 peak: 320)", "memory-bound", C.color("warprag-fused"), "GB/s"),
-                ]))
-                metric = gr.Radio(list(C.SCALE_METRICS), value=list(C.SCALE_METRICS)[0], label="Show")
-                sc_plot = gr.Plot(C.scale_chart(sc, list(C.SCALE_METRICS)[0]), show_label=False)
-                metric.change(lambda m: C.scale_chart(sc, m), [metric], [sc_plot])
-                gr.HTML(T.note("Index memory is the size the index must hold (vectors + norms, + ids for IVF). "
-                               "The measured values in scale.csv include memory left over from earlier benchmark "
-                               "sections; that harness bug is fixed and the next full run will measure it directly."))
-            gr.HTML(T.takeaway("Exact search grows linearly (10× data → ~9× time); IVF grows far slower, so the "
-                               "gap widens from ~6× at 1M to ~18× at 10M."))
-
-        # ============================================================ 7 under the hood
-        with gr.Tab("Under the hood"):
-            gr.HTML(T.caption("How the kernels work, and which part of the course each idea comes from."))
-            with gr.Tabs():
-                with gr.Tab("Fused kernel, step by step"):
-                    step = gr.State(0)
-                    step_html = gr.HTML(G.fused_step(0))
-                    with gr.Row():
-                        back = gr.Button("◀ Back")
-                        nxt = gr.Button("Next ▶", variant="primary")
-                    nxt.click(lambda i: (min(i + 1, len(G.STEPS) - 1), G.fused_step(min(i + 1, len(G.STEPS) - 1))),
-                              [step], [step, step_html])
-                    back.click(lambda i: (max(i - 1, 0), G.fused_step(max(i - 1, 0))), [step], [step, step_html])
-                with gr.Tab("Load-balancing simulator"):
-                    gr.HTML(T.caption("A toy GPU scheduler fed with the <b>real list sizes</b> of our IVF index: "
-                                      "blocks go to whichever of the 40 SMs frees up first. Change the chunk size "
-                                      "and watch the finish line move towards perfect balance."))
-                    with gr.Row():
-                        sim_idx = gr.Radio(["skewed index", "balanced index (k-means)"], value="skewed index",
-                                           label="Index")
-                        sim_batch = gr.Radio(["1", "8", "64"], value="1", label="Queries in the batch (16 lists each)")
-                        sim_chunk = gr.Radio(["128", "256", "512", "1024", "2048"], value="512", label="Chunk size")
-                    sim_cards = gr.HTML()
-                    sim_plot = gr.Plot(show_label=False)
-
-                    def simulate(index, batch, chunk):
-                        if cs is None:
-                            return T.note("cluster_sizes_balance.csv missing"), C.empty("no data")
-                        clustering = "skewed" if index.startswith("skewed") else "kmeans"
-                        sizes = cs[cs["clustering"] == clustering]["size"].to_numpy()
-                        # each query probes 16 lists; queries land in big clusters more often
-                        rng = np.random.default_rng(3)
-                        probed = np.concatenate([rng.choice(sizes, 16, replace=False, p=sizes / sizes.sum())
-                                                 for _ in range(int(batch))])
-                        fig, st = C.schedule_pair(probed, int(chunk))
-                        (n_name, n), (c_name, c) = list(st.items())
-                        return T.cards([
-                            T.stat_card(_pct(n["busy"]), f"SMs busy, {n_name}", f"{n['blocks']:,} blocks",
-                                        C.color("warprag-ivf-naive")),
-                            T.stat_card(_pct(c["busy"]), f"SMs busy, {c_name}", f"{c['blocks']:,} blocks",
-                                        C.color("warprag-ivf-chunked")),
-                            T.stat_card(f"{n['finish'] / c['finish']:.2f}×", "faster finish with chunking",
-                                        "simulation, not a measurement", T.ACCENT)]), fig
-
-                    sim_in = [sim_idx, sim_batch, sim_chunk]
-                    for comp in sim_in:
-                        comp.change(simulate, sim_in, [sim_cards, sim_plot])
-                    demo.load(simulate, sim_in, [sim_cards, sim_plot])
-                with gr.Tab("Roofline"):
-                    rl = saved.table("roofline.csv")
-                    plateau = 0.0
-                    if rl is not None and "gflops" in rl:
-                        ours = rl[rl["method"].astype(str).str.startswith("warprag") & ~rl["method"].astype(str).str.contains("cublas")]
-                        plateau = float(ours["gflops"].max()) if len(ours) else 0.0
-                    gr.HTML(T.caption("Below the slanted line a kernel waits for memory; under the flat line it "
-                                      "waits for arithmetic. At batch 1 the fused kernel runs at "
-                                      f"<b>{h.get('fused_gbs_b1', 0):.0f} GB/s</b>, close to the memory roof; at "
-                                      f"large batches our kernels stop at ~{plateau:.0f} GFLOP/s (shared-memory bound) while "
-                                      "cuBLAS goes further."))
-                    gr.Plot(C.roofline(rl) if rl is not None else C.empty("no data"), show_label=False)
-                with gr.Tab("Syllabus map"):
-                    gr.HTML(SYLLABUS)
     return demo
-
-
-SYLLABUS = """<div class="wr-units">
-<div class="wr-unit"><div class="u">Unit I</div><div class="t">Quantitative design</div><div class="d">
-Roofline and memory-bound estimate (Under the hood → Roofline); Amdahl's law measured on the RAG
-pipeline (Ask WarpRAG → time breakdown).</div></div>
-<div class="wr-unit"><div class="u">Unit II</div><div class="t">Synchronization</div><div class="d">
-Warp shuffles <code>__shfl_xor_sync</code> to merge top-k lists; <code>__syncthreads()</code> around
-shared-memory tiles; <code>atomicAdd</code> for k-means centroid sums and IVF list slots.</div></div>
-<div class="wr-unit"><div class="u">Unit III</div><div class="t">GPU architecture &amp; CUDA</div><div class="d">
-Tiling in shared memory, coalesced loads, register-resident queues, warps and SM scheduling
-(Inside the GPU), CUDA Graphs for launch overhead.</div></div>
-<div class="wr-unit"><div class="u">Unit IV</div><div class="t">Parallel algorithm design</div><div class="d">
-Decomposition into blocks, prefix sums (IVF build, chunk work lists), load balancing by chunking
-(Inside the GPU, simulator); variable work per query through masked work lists (Adaptive IVF).</div></div>
-<div class="wr-unit"><div class="u">Unit V</div><div class="t">Applied GPU programming</div><div class="d">
-PyTorch and FAISS baselines, CuPy + NVRTC kernel loading, the end-to-end RAG application
-(Ask WarpRAG), and a learned model (gradient-boosted trees) evaluated inside a CUDA kernel
-to give each query its own search budget (Adaptive IVF).</div></div>
-</div>"""
 
 
 def make_lab(offline: bool, use_llm: bool, saved: Saved):
