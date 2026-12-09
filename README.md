@@ -58,7 +58,7 @@ warprag/
 Commands the notebook runs, from inside `warprag/`:
 
 ```bash
-pip install -q faiss-gpu-cu12 sentence-transformers gradio plotly h5py pymupdf
+pip install -q faiss-gpu-cu12 sentence-transformers "gradio>=6.0" plotly h5py pymupdf
 ```
 
 Kaggle already ships CuPy (`cupy-cuda13x`). Don't also install `cupy-cuda12x`: having two CuPy packages installed side by side triggers a warning and can break imports.

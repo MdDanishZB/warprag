@@ -1,6 +1,6 @@
 """Live demo: the parts that need no GPU (GPU lock, adaptive search explorer, Ask-tab inspection,
 your-documents knowledge base, measured router with a simulated crowd,
-warm-up / system check, snapshot replay).
+warm-up / system check, snapshot replay, animated widgets).
 
 Runs with pytest on Kaggle, or as a plain script anywhere:  python3 tests/test_live_demo_cpu.py
 LiveLab is built without its constructor (no corpus, no GPU) and given fake engines.
@@ -795,6 +795,47 @@ def test_offline_ask_replays_the_recorded_inspection():
                 os.environ.pop("WARPRAG_RESULTS", None)
             else:
                 os.environ["WARPRAG_RESULTS"] = old
+
+
+# ------------------------------------------------------------------ UI-1: animated widgets, staging, chips
+def test_widget_payloads_are_clean_json():
+    import json
+    from app import widgets as W
+    d = W.payload({"a": np.float32(1.5), "b": np.arange(3), "c": float("nan"), "d": (1, float("inf")), 7: "k"})
+    assert json.loads(d) == {"a": 1.5, "b": [0, 1, 2], "c": None, "d": [1, None], "7": "k"}
+    assert W.payload(None) == ""
+    p = W.pulse_payload("q/s", 11157.5, "q/s", [6437, 10945])
+    assert p["bars"] == [6437 / 10945, 1.0] and p["value"] == 11157.5
+    assert W.pulse_payload("x", 0, bars=[0, 0])["bars"] == [0.0, 0.0]
+
+
+def test_widget_script_and_wiring():
+    from app import widgets as W
+    head = W.head()
+    assert head.startswith("<script>") and "WarpRAG" in head and "renderers.pulse" in head
+    for kind in W.KINDS:                                   # every Python kind has a JS renderer
+        assert f"renderers.{kind} =" in head, kind
+    js = W.js_on_load("pulse")
+    assert "watch('value', go)" in js and "WarpRAG.render('pulse'" in js
+    import gradio as gr
+    with gr.Blocks():
+        w = W.widget("pulse", 120, W.pulse_payload("x", 1))
+    assert "wr-w-pulse" in w.html_template and "wr-stagepanel" in w.html_template
+    try:
+        W.widget("nope")
+        raise AssertionError("unknown kind accepted")
+    except ValueError:
+        pass
+
+
+def test_staged_handlers_show_work_first():
+    from app.dashboard import staged
+    from app import theme as T
+    run = staged(lambda a, b: (f"{a}{b}", "x", "y"), 3, 1, lambda a, b: f"working on {a}")
+    steps = list(run("q", 2))
+    assert len(steps) == 2 and steps[0][1] == T.working("working on q") and steps[1] == ("q2", "x", "y")
+    one = list(staged(lambda: "done", 1, 0, "busy")())
+    assert one[0] == T.working("busy") and one[1] == "done"
 
 
 # ------------------------------------------------------------------ plain-script runner

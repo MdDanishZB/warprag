@@ -114,6 +114,52 @@ footer {{ display: none !important; }}
 .wr-table th {{ color: {MUTED}; font-weight: 600; font-size: 12.5px; }}
 .wr-table td.best {{ font-weight: 700; color: {GOOD}; }}
 .wr-table td small {{ color: {MUTED}; font-weight: 400; }}
+
+/* ---------- live-demo refresh: projector type, motion, GPU stage panels ---------- */
+.gradio-container {{ font-size: 16px; }}
+button[role="tab"] {{ font-size: 15.5px !important; font-weight: 600 !important; }}
+.wr-caption {{ font-size: 16px; }}
+.wr-card .v {{ font-size: 38px; }}
+.wr-card {{ transition: transform .15s ease, box-shadow .15s ease; }}
+.wr-card:hover {{ transform: translateY(-2px); box-shadow: 0 6px 18px rgba(19,41,75,.10); }}
+
+/* everything that arrives slides in, cards and passages one after another */
+@keyframes wr-in {{ from {{ opacity: 0; transform: translateY(8px); }} to {{ opacity: 1; transform: none; }} }}
+.wr-card, .wr-pass, .wr-answer, .wr-ok, .wr-stage, .wr-checks tr {{ animation: wr-in .45s ease both; }}
+.wr-cards > :nth-child(2), .wr-pass:nth-child(2) {{ animation-delay: .08s; }}
+.wr-cards > :nth-child(3), .wr-pass:nth-child(3) {{ animation-delay: .16s; }}
+.wr-cards > :nth-child(4), .wr-pass:nth-child(4) {{ animation-delay: .24s; }}
+.wr-cards > :nth-child(5), .wr-pass:nth-child(5) {{ animation-delay: .32s; }}
+@media (prefers-reduced-motion: reduce) {{ * {{ animation: none !important; transition: none !important; }} }}
+
+/* dark "GPU stage" panels that hold the animated widgets */
+.wr-stagepanel {{ position: relative; border-radius: 14px; padding: 14px 16px; color: #e6edf7;
+  background: radial-gradient(120% 140% at 0% 0%, #1d3a66 0%, #0f1f38 55%, #0a1526 100%);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); }}
+.wr-stagepanel .wr-note {{ color: #9fb3cf; }}
+.wr-replay {{ position: absolute; top: 10px; right: 12px; font-size: 11.5px; letter-spacing: .04em;
+  color: #9fb3cf; border: 1px solid rgba(159,179,207,.35); border-radius: 999px; padding: 2px 9px; }}
+.wr-pulse-head {{ display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }}
+.wr-pulse-v {{ font-size: 40px; font-weight: 800; color: #5eead4; letter-spacing: -.02em; }}
+.wr-pulse-u {{ font-size: 16px; color: #9fb3cf; }}
+.wr-pulse-l {{ flex-basis: 100%; font-size: 14px; color: #cfdaea; }}
+
+/* "the GPU is working" placeholder while a handler runs */
+@keyframes wr-shimmer {{ from {{ background-position: -400px 0; }} to {{ background-position: 400px 0; }} }}
+.wr-working {{ display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-radius: 12px;
+  font-size: 15px; color: {INK}; border: 1px solid {LINE};
+  background: linear-gradient(90deg, #f1f5fb 0%, #dfeafa 50%, #f1f5fb 100%); background-size: 800px 100%;
+  animation: wr-shimmer 1.2s linear infinite; }}
+.wr-working::before {{ content: ""; width: 14px; height: 14px; border-radius: 50%; background: {ACCENT};
+  box-shadow: 0 0 0 0 rgba(42,120,214,.6); animation: wr-ping 1s ease-out infinite; }}
+@keyframes wr-ping {{ to {{ box-shadow: 0 0 0 12px rgba(42,120,214,0); }} }}
+
+/* example-question chips */
+.wr-chips {{ gap: 8px !important; flex-wrap: wrap !important; }}
+.wr-chip {{ flex: 0 0 auto !important; min-width: 0 !important; border-radius: 999px !important;
+  font-size: 13.5px !important; padding: 4px 14px !important; background: #eef5fd !important;
+  color: #1d4f91 !important; border: 1px solid #cfe0f6 !important; }}
+.wr-chip:hover {{ background: #dbeafb !important; }}
 """
 
 
@@ -126,6 +172,11 @@ FORCE_LIGHT_JS = """() => {
     window.location.replace(u.href);
   }
 }"""
+
+
+def working(text: str = "The GPU is working…") -> str:
+    """Placeholder shown while a live handler runs (handlers yield it first)."""
+    return f'<div class="wr-working">{esc(text)}</div>'
 
 
 def esc(s) -> str:

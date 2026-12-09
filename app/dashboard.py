@@ -23,6 +23,7 @@ import numpy as np  # noqa: E402
 from app import charts as C  # noqa: E402
 from app import diagrams as G  # noqa: E402
 from app import theme as T  # noqa: E402
+from app import widgets as W  # noqa: E402
 from app.results import (ADAPTIVE_DATASETS, Saved, adaptive_headline,  # noqa: E402
                          load_adaptive, matched_recall)
 
@@ -251,6 +252,31 @@ def gpu_error(e: Exception) -> str:
                   "failing, restart the dashboard, or start it with --offline to replay the recorded snapshot.")
 
 
+# ---------------------------------------------------------------- staging: show the GPU working, then the result
+def staged(fn, n_out: int, slot: int, text):
+    """Turn a handler into a generator: first a 'GPU working' placeholder in output `slot` (others unchanged),
+    then fn's result. `text` is a string or a function of the handler's inputs."""
+    import gradio as gr
+
+    def run(*args):
+        first = [gr.update()] * n_out
+        first[slot] = T.working(text(*args) if callable(text) else text)
+        yield tuple(first) if n_out > 1 else first[0]
+        yield fn(*args)
+    return run
+
+
+def chips(questions: list[str]):
+    """A row of clickable example questions; returns [(button, question)]."""
+    import gradio as gr
+
+    out = []
+    with gr.Row(elem_classes="wr-chips"):
+        for q in questions:
+            out.append((gr.Button(q, size="sm", elem_classes="wr-chip"), q))
+    return out
+
+
 # ---------------------------------------------------------------- system check (warm-up results)
 def health_html(lab, saved: Saved) -> tuple[str, str]:
     """(accordion label, table) from the warm-up checklist (live) or the offline backup's state."""
@@ -320,6 +346,7 @@ def build_app(lab, saved: Saved):
                                            scale=5)
                     engine = gr.Radio([(C.pretty(e), e) for e in engines], value=engines[0] if engines else None,
                                       label="Search engine", scale=4)
+                ask_chips = chips(qs[:5])
                 with gr.Row():
                     k = gr.Slider(1, 10, value=5, step=1, label="passages to retrieve", scale=2)
                     gen = gr.Checkbox(value=True, label="generate an answer", scale=1)
@@ -359,7 +386,11 @@ def build_app(lab, saved: Saved):
                         rows = []
                     return gr.update(value=C.engine_compare(rows), visible=True)
 
-                ask.click(on_ask, [question, engine, k, gen], [big, answer, amdahl, passages])
+                ask_run = staged(on_ask, 4, 0, f"Searching {getattr(lab, 'n', 0):,} passages on the GPU …")
+                ask_io = ([question, engine, k, gen], [big, answer, amdahl, passages])
+                ask.click(ask_run, *ask_io)
+                for b, c in ask_chips:
+                    b.click(lambda c=c: c, None, question).then(ask_run, *ask_io)
                 cmp_btn.click(on_cmp, [question], [cmp_plot])
                 demo.load(on_ask, [question, engine, k, gen], [big, answer, amdahl, passages])
             gr.HTML(T.takeaway("The vector search is a tiny slice of the total time; the language model "
@@ -383,6 +414,7 @@ def build_app(lab, saved: Saved):
                     ex_q = gr.Dropdown(eq, value=eq[0], allow_custom_value=live, scale=5,
                                        label="Question" + (" (type your own)" if live else " (offline: recorded questions)"))
                     ex_go = gr.Button("Explain the search", variant="primary", scale=1)
+                ex_chips = chips(eq[:5])
                 ex_eff = gr.Slider(1, max(len(lams), 2), step=1, value=start,
                                    label="Effort: how much may the model scan? (λ = price of one vector; right = "
                                          "cheaper vectors = more groups)")
@@ -414,15 +446,21 @@ def build_app(lab, saved: Saved):
                             None, "", "", "", ""
                     ex_ids = set(x["exact_ids"])
                     pas = x["passages"]
+                    gr.Info(f"Adaptive IVF scanned {x['m_kernel']} of {x['P']} groups: "
+                            f"{_pct(max(x['vectors_saved'], 0))} fewer vectors than normal IVF "
+                            f"({x['plain_nprobe']} groups).")
                     return (explorer_check(x), explorer_cards(x), C.adaptive_explain(x), explorer_story(x),
                             T.passages_html(_with_group(pas["adaptive"]), exact_ids=ex_ids),
                             T.passages_html(_with_group(pas["plain"]), exact_ids=ex_ids),
                             T.passages_html(_with_group(pas["exact"])))
 
                 ex_out = [ex_check, ex_cards, ex_plot, ex_story, ex_ad, ex_pl, ex_ex]
-                ex_go.click(on_explain, [ex_q, ex_eff], ex_out)
-                ex_q.input(on_explain, [ex_q, ex_eff], ex_out)
-                ex_eff.release(on_explain, [ex_q, ex_eff], ex_out)
+                ex_run = staged(on_explain, 7, 1, "Running round 1, the model and round 2 on the GPU …")
+                ex_go.click(ex_run, [ex_q, ex_eff], ex_out)
+                ex_q.input(ex_run, [ex_q, ex_eff], ex_out)
+                ex_eff.release(ex_run, [ex_q, ex_eff], ex_out)
+                for b, c in ex_chips:
+                    b.click(lambda c=c: c, None, ex_q).then(ex_run, [ex_q, ex_eff], ex_out)
             gr.HTML(T.takeaway("Easy questions stop after a few groups, hard ones get more: the work follows the "
                                "question. Compare <b>vectors scanned</b>, not just groups (groups differ in size). "
                                "At batch 1 the model's ~1 ms makes adaptive IVF slower; its speed-up comes in "
@@ -459,8 +497,9 @@ def build_app(lab, saved: Saved):
                         except Exception as e:  # noqa: BLE001
                             return T.note(f"{type(e).__name__}: {T.esc(str(e))[:200]}"), "", ""
 
-                    lib_go.click(on_lib, [lib_q, kb_gen], [lib_head, lib_ans, lib_pas])
-                    lib_q.submit(on_lib, [lib_q, kb_gen], [lib_head, lib_ans, lib_pas])
+                    lib_run = staged(on_lib, 3, 0, f"Searching {lib['passages']:,} passages of your books on the GPU …")
+                    lib_go.click(lib_run, [lib_q, kb_gen], [lib_head, lib_ans, lib_pas])
+                    lib_q.submit(lib_run, [lib_q, kb_gen], [lib_head, lib_ans, lib_pas])
 
                 gr.HTML('<h3 style="margin:16px 0 4px">Upload a document</h3>')
                 gr.HTML(T.note("PDF, TXT or MD, up to 25 MB and 600 pages; scanned PDFs without a text layer are "
@@ -480,6 +519,8 @@ def build_app(lab, saved: Saved):
                         uid, info = lab.kb_upload(path)
                     except Exception as e:  # noqa: BLE001 - extraction / limit errors are shown, not raised
                         return None, T.note(f"Could not index this file: {T.esc(str(e))[:240]}")
+                    gr.Info(f"Indexed {info['passages']:,} passages from {info['pages']:,} pages in "
+                            f"{info.get('extract_s', 0) + info.get('embed_s', 0):.1f} s.")
                     return uid, kb_cards(info, "document indexed just now")
 
                 def on_up_ask(uid, q, g):
@@ -492,9 +533,11 @@ def build_app(lab, saved: Saved):
                     except Exception as e:  # noqa: BLE001
                         return T.note(f"{type(e).__name__}: {T.esc(str(e))[:200]}"), "", ""
 
-                up_file.upload(on_upload, [up_file], [up_id, up_status])
-                up_go.click(on_up_ask, [up_id, up_q, kb_gen], [up_head, up_ans, up_pas])
-                up_q.submit(on_up_ask, [up_id, up_q, kb_gen], [up_head, up_ans, up_pas])
+                up_file.upload(staged(on_upload, 2, 1, "Reading, splitting and embedding your document on the GPU …"),
+                               [up_file], [up_id, up_status])
+                up_run = staged(on_up_ask, 3, 0, "Searching your document on the GPU …")
+                up_go.click(up_run, [up_id, up_q, kb_gen], [up_head, up_ans, up_pas])
+                up_q.submit(up_run, [up_id, up_q, kb_gen], [up_head, up_ans, up_pas])
             gr.HTML(T.takeaway("The same GPU search answers questions about your own books, with page citations. "
                                "A few thousand passages need no index: exact search is already sub-millisecond."))
 
@@ -718,6 +761,7 @@ def build_app(lab, saved: Saved):
                                       "Your question (live mode only)", interactive=live, scale=5)
                     cr_go = gr.Button("Serve the crowd", variant="primary", scale=1)
                 cr_cards = gr.HTML(T.note("Pick how many users ask at once and press <b>Serve the crowd</b>."))
+                cr_pulse = W.widget("pulse", height=150)
                 cr_line = gr.HTML()
                 cr_plot = gr.Plot(C.router_chart(rt), show_label=False)
                 cr_own = gr.HTML()
@@ -726,19 +770,29 @@ def build_app(lab, saved: Saved):
                     try:
                         x = lab.crowd(int(n), mode, (q or "")[:QUESTION_MAX] if live else None)
                     except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
-                        return T.note(f"{type(e).__name__}: {T.esc(str(e))[:240]}"), "", gr.update(), ""
+                        return T.note(f"{type(e).__name__}: {T.esc(str(e))[:240]}"), gr.update(), "", gr.update(), ""
                     own = ""
                     if x.get("passages"):
                         from app.router import LABEL
                         own = (f'<h4 style="margin:6px 0">Your question, answered inside the batch of {x["n"]:,} by '
                                f'{LABEL[x["used"]]}</h4>' + T.passages_html(x["passages"], exact_ids=set(x["exact_ids"])))
-                    return (crowd_cards(x), crowd_line(x),
+                    from app.router import LABEL
+                    u = x["results"][x["used"]]
+                    gr.Info(f"{LABEL[x['used']]} served {x['n']:,} users in {u['batch_ms']:.1f} ms"
+                            + (" (router's choice)." if x["mode"] == "auto" else " (forced)."))
+                    pulse = W.payload(W.pulse_payload(
+                        f"questions per second with {LABEL[x['used']]} · {x['n']:,} users in one batch",
+                        u["qps"], "q/s", [x["results"][e]["qps"] for e in ("plain", "adaptive")],
+                        names=[f"{LABEL[e]}: {x['results'][e]['qps']:,.0f} q/s" for e in ("plain", "adaptive")],
+                        highlight=("plain", "adaptive").index(x["used"])))
+                    return (crowd_cards(x), pulse, crowd_line(x),
                             C.router_chart(lab.router(), x["n"], x["used"], x["results"], bool(x.get("replayed"))), own)
 
-                cr_out = [cr_cards, cr_line, cr_plot, cr_own]
-                cr_go.click(on_crowd, [cr_n, cr_mode, cr_q], cr_out)
-                cr_n.change(on_crowd, [cr_n, cr_mode, cr_q], cr_out)
-                cr_mode.change(on_crowd, [cr_n, cr_mode, cr_q], cr_out)
+                cr_out = [cr_cards, cr_pulse, cr_line, cr_plot, cr_own]
+                cr_run = staged(on_crowd, 5, 0, lambda n, mode, q: f"Serving {int(n):,} users in one GPU batch …")
+                cr_go.click(cr_run, [cr_n, cr_mode, cr_q], cr_out)
+                cr_n.change(cr_run, [cr_n, cr_mode, cr_q], cr_out)
+                cr_mode.change(cr_run, [cr_n, cr_mode, cr_q], cr_out)
                 if live:
                     with gr.Row():
                         cr_re = gr.Button("Re-measure the crossover on this GPU (~30 s)", scale=1)
@@ -791,7 +845,7 @@ def main() -> None:
         print_checks(warm_up(lab))
     demo = build_app(lab, saved)
     demo.queue(default_concurrency_limit=1)  # one GPU: run requests one at a time
-    demo.launch(share=a.share, server_port=a.port, theme=T.theme(), css=T.CSS, js=T.FORCE_LIGHT_JS,
+    demo.launch(share=a.share, server_port=a.port, theme=T.theme(), css=T.CSS, js=T.FORCE_LIGHT_JS, head=W.head(),
                 max_file_size="25mb")  # uploads in Your documents (rag.library.UPLOAD_LIMITS)
 
 
