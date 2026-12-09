@@ -687,3 +687,47 @@ def adaptive_explain(x: dict) -> go.Figure:
     fig.update_yaxes(title="cost-rule score", showgrid=False, secondary_y=True)
     fig.update_layout(barmode="overlay", bargap=0.15, legend=dict(orientation="h", y=-0.22, x=0))
     return style(fig, f"Which groups were worth scanning? (λ = {x['lam']:.2g})", 460)
+
+
+# ---------------------------------------------------------------- many users: the measured router
+def router_chart(router, batch: int | None = None, used: str | None = None, live: dict | None = None,
+                 replayed: bool = False) -> go.Figure:
+    """Measured q/s vs questions per batch for normal and adaptive IVF (app.router.Router), the range where
+    the router picks adaptive IVF shaded, and (optionally) this run's batch size and live measurement."""
+    from app.router import LABEL
+    names = {"plain": "warprag-ivf-chunked", "adaptive": "warprag-ivf-adaptive"}
+    fig = go.Figure()
+    co = router.crossover()
+    bmax = max(router.batches)
+    lg = math.log10  # on a log axis, the axis range and annotations take log10 units; shapes take data values
+    if co is not None:
+        fig.add_vrect(x0=co / 1.3, x1=bmax * 1.3, fillcolor=color("warprag-ivf-adaptive"), opacity=0.08,
+                      line_width=0, layer="below")
+        fig.add_annotation(x=lg(co / 1.3), y=1, yref="paper", xanchor="left", yanchor="bottom", showarrow=False,
+                           text=f"router picks adaptive IVF (≥ {co:,} questions)", font=dict(size=12, color=INK))
+    for e in ("plain", "adaptive"):
+        g = router.df[router.df["engine"] == e]
+        if g.empty:
+            continue
+        p = router.param.get(e)
+        ptxt = f"nprobe {int(p)}" if e == "plain" and p == p else f"λ {float(p):.2g}" if p == p else ""
+        fig.add_scatter(x=g["batch"], y=g["qps"], mode="lines+markers", name=f"{LABEL[e]} ({ptxt}, recall "
+                        f"{router.recall[e]:.3f})", line=dict(color=color(names[e]), width=3),
+                        marker=dict(size=8), customdata=g[["lat_p50_ms", "lat_p99_ms"]].to_numpy(),
+                        hovertemplate="%{x:,} questions: %{y:,.0f} q/s · p50 %{customdata[0]:.2f} ms · "
+                                      "p99 %{customdata[1]:.2f} ms<extra></extra>")
+    if batch:
+        fig.add_vline(x=batch, line=dict(color=INK, width=2, dash="dot"))
+    if live:
+        for e, v in live.items():
+            fig.add_scatter(x=[batch], y=[v["qps"]], mode="markers", showlegend=e == used,
+                            name=("this batch size (saved)" if replayed else "this run (live)") if e == used else None,
+                            marker=dict(symbol="star" if e == used else "circle-open", size=18 if e == used else 13,
+                                        color=color(names[e]), line=dict(color=INK, width=1.5)),
+                            hovertemplate=f"this run, {LABEL[e]}: %{{y:,.0f}} q/s<extra></extra>")
+    vals = router.df["batch"].to_numpy(float)
+    fig.update_xaxes(title="questions arriving together (batch size)", range=[lg(min(vals) / 1.3), lg(bmax * 1.3)],
+                     **log_axis({}, vals))
+    fig.update_yaxes(type="log", title="questions per second")
+    fig.update_layout(legend=dict(x=0.01, y=0.99, xanchor="left"))
+    return style(fig, "Which engine is faster depends on how many questions arrive together", 420)

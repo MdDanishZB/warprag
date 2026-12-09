@@ -4,9 +4,9 @@
     python -m app.dashboard --share --no-llm   # live, retrieval only (saves GPU memory)
     python -m app.dashboard --offline          # no GPU: saved results + results/demo snapshot
 
-Ten tabs in presentation order: Overview, Ask WarpRAG, Try adaptive search (live explorer), Your documents,
+Eleven tabs in presentation order: Overview, Ask WarpRAG, Try adaptive search (live explorer), Your documents,
 Benchmark race, Inside the GPU,
-Speed vs accuracy, Adaptive IVF (Contribution C), Scale, Under the hood. Every chart can be drawn from saved files, so the
+Speed vs accuracy, Adaptive IVF (Contribution C), Many users (router), Scale, Under the hood. Every chart can be drawn from saved files, so the
 offline mode is a complete backup for presentation day.
 """
 from __future__ import annotations
@@ -90,6 +90,7 @@ GUIDE = """<ol class="wr-guide">
 <li><b>Inside the GPU</b>: which SM ran which block, and when: why load balancing matters.</li>
 <li><b>Speed vs accuracy</b>: turn one knob (nprobe) and see recall, time and the answer change.</li>
 <li><b>Adaptive IVF</b>: a small learned model decides, per question, how many groups are worth searching.</li>
+<li><b>Many users (router)</b>: 1 to 4,096 simulated users at once on the GPU; the router picks normal or adaptive IVF from measurements.</li>
 <li><b>Scale</b>: 1M → 10M vectors.</li>
 <li><b>Under the hood</b>: how the kernels work, step by step, and which syllabus unit each uses.</li>
 </ol>"""
@@ -261,6 +262,49 @@ def kb_answer(question: str, r: dict) -> tuple[str, str, str]:
             'it is faster than IVF\'s fixed costs; IVF pays off at scale (Scale tab).</div>')
     ans = T.answer_html(question, r["answer"], r["passages"] if r.get("generate_ms") else None)
     return head, ans, T.passages_html(r["passages"])
+
+
+
+# ---------------------------------------------------------------- tab: many users (measured router)
+USER_CHOICES = ["1", "4", "16", "64", "256", "1024", "4096"]
+
+
+def crowd_cards(x: dict) -> str:
+    from app.router import LABEL
+    used, res = x["used"], x["results"]
+    u = res[used]
+    if x["mode"] == "auto":
+        how = f"router's choice: {x['reason']}"
+    else:
+        how = f"forced; the router would pick {LABEL[x['router']]}"
+    who = "SQuAD test questions as users" + (" + your question" if x.get("own_question") else "")
+    rec = "–" if u["recall10"] is None else f"{u['recall10']:.3f}"
+    return T.cards([
+        T.stat_card(f"{x['n']:,}", "users served in one GPU batch", who, T.ACCENT),
+        T.stat_card(LABEL[used], "engine used", how, C.color(C_ENGINE[used])),
+        T.stat_card(f"{u['batch_ms']:.1f}", f"for the whole batch · {u['qps']:,.0f} questions/s",
+                    "saved measurement (offline)" if x.get("replayed") else "measured now, median of 3 calls",
+                    T.GOOD, "ms"),
+        T.stat_card(rec, "recall@10 against exact search", "on these test questions", C.color("warprag-fused")),
+    ])
+
+
+def crowd_line(x: dict) -> str:
+    from app.router import LABEL
+    res = x["results"]
+    parts = [f'{LABEL[e]}: <b>{v["qps"]:,.0f}</b> q/s ({v["batch_ms"]:.1f} ms)' for e, v in res.items()]
+    fastest = max(res, key=lambda e: res[e]["qps"])
+    ok = "✓ the router's pick was the faster engine in this run" if fastest == x["router"] else \
+        "✗ in this run the other engine was faster (measurement noise near the crossover)"
+    co = f"measured crossover: adaptive IVF from {x['crossover']:,} questions per batch" if x.get("crossover") \
+        else "adaptive IVF was never faster in the measured sweep"
+    if x.get("replayed"):
+        return (f'<div class="wr-caption">Saved measurements at this batch size (offline replay): {" · ".join(parts)}. '
+                f'{co}.</div>')
+    return f'<div class="wr-caption">Both engines ran on this batch: {" · ".join(parts)}. {ok}. {co}.</div>'
+
+
+C_ENGINE = {"plain": "warprag-ivf-chunked", "adaptive": "warprag-ivf-adaptive"}
 
 
 # ---------------------------------------------------------------- app
@@ -725,6 +769,65 @@ def build_app(lab, saved: Saved):
                                "second at the same accuracy (95%). The model costs about a millisecond per call, "
                                "so for small batches (1–16 questions) normal IVF is still faster: switch the batch "
                                "to 16 to see it."))
+
+        # ============================================================ 5b many users: measured router
+        with gr.Tab("Many users (router)"):
+            gr.HTML(T.caption("<b>Simulated users, real GPU measurements.</b> Each user is one of 4,096 SQuAD test "
+                              "questions (never used for training), all arriving at once as one batch. Adaptive IVF "
+                              "pays about 1 ms per call for its model, so whether it beats normal IVF depends on how "
+                              "many questions arrive together. The router picks the engine from measurements."))
+            rt = lab.router() if lab is not None and hasattr(lab, "router") else None
+            if rt is None:
+                gr.HTML(T.note("No router measurements yet: run <code>python -m bench.router_sweep</code> on a GPU "
+                               "(notebook cell), which writes results/rag/router_sweep.csv."))
+            else:
+                with gr.Row():
+                    cr_n = gr.Radio(USER_CHOICES, value="1", label="Users asking at the same time", scale=3)
+                    cr_mode = gr.Radio([("Router decides", "auto"), ("Force normal IVF", "plain"),
+                                        ("Force adaptive IVF", "adaptive")], value="auto", label="Engine", scale=2)
+                with gr.Row():
+                    cr_q = gr.Textbox(label="Your question (rides along with the simulated users)" if live else
+                                      "Your question (live mode only)", interactive=live, scale=5)
+                    cr_go = gr.Button("Serve the crowd", variant="primary", scale=1)
+                cr_cards = gr.HTML(T.note("Pick how many users ask at once and press <b>Serve the crowd</b>."))
+                cr_line = gr.HTML()
+                cr_plot = gr.Plot(C.router_chart(rt), show_label=False)
+                cr_own = gr.HTML()
+
+                def on_crowd(n, mode, q):
+                    try:
+                        x = lab.crowd(int(n), mode, (q or "")[:QUESTION_MAX] if live else None)
+                    except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
+                        return T.note(f"{type(e).__name__}: {T.esc(str(e))[:240]}"), "", gr.update(), ""
+                    own = ""
+                    if x.get("passages"):
+                        from app.router import LABEL
+                        own = (f'<h4 style="margin:6px 0">Your question, answered inside the batch of {x["n"]:,} by '
+                               f'{LABEL[x["used"]]}</h4>' + T.passages_html(x["passages"], exact_ids=set(x["exact_ids"])))
+                    return (crowd_cards(x), crowd_line(x),
+                            C.router_chart(lab.router(), x["n"], x["used"], x["results"], bool(x.get("replayed"))), own)
+
+                cr_out = [cr_cards, cr_line, cr_plot, cr_own]
+                cr_go.click(on_crowd, [cr_n, cr_mode, cr_q], cr_out)
+                cr_n.change(on_crowd, [cr_n, cr_mode, cr_q], cr_out)
+                cr_mode.change(on_crowd, [cr_n, cr_mode, cr_q], cr_out)
+                if live:
+                    with gr.Row():
+                        cr_re = gr.Button("Re-measure the crossover on this GPU (~30 s)", scale=1)
+                        cr_re_msg = gr.HTML()
+
+                    def on_remeasure():
+                        try:
+                            m = lab.remeasure_router()
+                        except Exception as e:  # noqa: BLE001
+                            return T.note(f"{type(e).__name__}: {T.esc(str(e))[:240]}"), gr.update()
+                        co = f"adaptive IVF from {m['crossover']:,} questions" if m["crossover"] else "no crossover"
+                        return T.note(f"Re-measured on this GPU: {co}."), C.router_chart(lab.router())
+
+                    cr_re.click(on_remeasure, None, [cr_re_msg, cr_plot])
+            gr.HTML(T.takeaway("Few questions at once: normal IVF (the model's fixed cost dominates). Many at once: "
+                               "adaptive IVF (it scans far fewer vectors). The router turns adaptive IVF's small-batch "
+                               "weakness into a measured, workload-aware decision."))
 
         # ============================================================ 6 scale
         with gr.Tab("Scale"):

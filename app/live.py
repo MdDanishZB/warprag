@@ -30,7 +30,7 @@ IVF_NLIST, IVF_NPROBE, CHUNK = 256, 16, 128
 RACE_BATCH, RACE_QUERIES, CPU_QUERIES = 256, 1024, 256
 LAT_CALLS, CPU_LAT_CALLS = 100, 15
 LIBRARY_NAME, MAX_UPLOADS, KB_TIMING = "library", 2, 7  # saved library name; uploads kept on the GPU
-EXPLAIN_TIMING, EXPLORER_SQUAD = 20, 10  # batch-1 timing repeats; SQuAD test questions offered
+EXPLAIN_TIMING, EXPLORER_SQUAD, CROWD_REPEAT = 20, 10, 3  # batch-1 timing repeats; SQuAD test questions offered
 
 
 def _wall_ms(fn, repeat: int) -> np.ndarray:
@@ -51,6 +51,15 @@ def _ids(a) -> np.ndarray:
     from baselines.common import to_numpy
 
     return np.asarray(to_numpy(a))
+
+
+def load_router():
+    """Router from the saved sweep (results/rag/router_sweep.csv), or None if it was never measured."""
+    from app.router import Router
+    from bench.router_sweep import sweep_path
+
+    p = sweep_path()
+    return Router(pd.read_csv(p)) if p.is_file() else None
 
 
 def gpu_locked(fn):
@@ -490,6 +499,94 @@ class LiveLab:
         r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
         return r
 
+    # ---------------------------------------------------------------- 7 · many users: measured router
+    def router(self):
+        """app.router.Router from results/rag/router_sweep.csv (bench.router_sweep), or None if not measured."""
+        if getattr(self, "_router", None) is None:
+            self._router = load_router()
+        return self._router
+
+    def _crowd_questions(self):
+        if getattr(self, "_crowd_q", None) is None:
+            from bench.router_sweep import test_questions
+            self._crowd_q = test_questions()
+        return self._crowd_q
+
+    def _router_engine(self, name: str):
+        """The two engines the router chooses between, on the same index (as measured by the sweep)."""
+        ad = self.rag.engine("warprag-ivf-adaptive")
+        if name == "adaptive":
+            return ad
+        cache = self.__dict__.setdefault("_plain_by_nprobe", {})
+        p = int(self.router().param["plain"])
+        if p not in cache:
+            s = ad.base.with_mode("chunked")
+            s.set_nprobe(p)
+            cache[p] = s
+        return cache[p]
+
+    @gpu_locked
+    def remeasure_router(self) -> dict:
+        """Re-run the router sweep on this GPU (quick settings, ~30 s) and switch to the new measurements."""
+        from app.router import Router
+        from baselines.common import to_device
+        from bench.router_sweep import sweep, sweep_path
+
+        q, gt = self._crowd_questions()
+        df = sweep(self.rag.engine("warprag-ivf-adaptive"), to_device(q), gt, quick=True)
+        df.to_csv(sweep_path(), index=False)
+        self._router = Router(df)
+        self.__dict__.pop("_plain_by_nprobe", None)
+        return {"crossover": self._router.crossover(), "rows": len(df)}
+
+    @gpu_locked
+    def crowd(self, n_users: int, mode: str = "auto", question: str | None = None, generate: bool = False,
+              k: int = 10, show: int = 5) -> dict:
+        """Serve n_users simulated users at once: n SQuAD test questions (never seen in training) as one GPU
+        batch, optionally with the presenter's question in row 0. Both engines run on the batch so the router's
+        choice can be checked; `mode` 'auto' uses the router's engine, 'plain'/'adaptive' force one.
+        Measurements are real (median of CROWD_REPEAT calls, wall clock incl. launch overhead)."""
+        from baselines.common import to_device
+        from bench.ground_truth import recall_at_k
+        from rag.embed import embed_query
+
+        r = self.router()
+        if r is None:
+            raise KeyError("No router measurements yet: run python -m bench.router_sweep (notebook) or press "
+                           "Re-measure.")
+        q, gt = self._crowd_questions()
+        n = max(1, min(int(n_users), len(q)))
+        Q = np.array(q[:n], dtype=np.float32, copy=True)
+        own = bool(question and question.strip())
+        if own:
+            Q[0] = embed_query(question.strip()[:300])[0]
+        Qd = to_device(Q)
+        choice = r.choose(n)
+        use = choice["engine"] if mode == "auto" else mode
+        res = {}
+        for e in ("plain", "adaptive"):
+            s = self._router_engine(e)
+            D, I = s.search(Qd, k)                                            # warm-up + results
+            ms = float(np.median(_wall_ms(lambda: s.search(Qd, k), CROWD_REPEAT)))
+            rows = slice(1 if own else 0, n)
+            ids = _ids(I)
+            rec = recall_at_k(ids[rows], gt[rows], k) if n > (1 if own else 0) else None
+            res[e] = {"batch_ms": ms, "qps": n / (ms / 1e3), "recall10": rec, "D": D, "I": I}
+        out = {"n": n, "mode": mode, "used": use, "router": choice["engine"], "reason": choice["reason"],
+               "estimates": choice["estimates"], "crossover": r.crossover(), "own_question": own,
+               "results": {e: {kk: v for kk, v in x.items() if kk not in ("D", "I")} for e, x in res.items()},
+               "params": dict(r.param)}
+        if own:
+            from app import explain as X
+            x = res[use]
+            passages = self._passages(x["I"][:1, :show], x["D"][:1, :show])
+            exact = _ids(self.rag.engine("warprag-fused").search(Qd[:1], show)[1])[0]
+            out["passages"] = X.inspect(passages, exact)["passages"]
+            out["exact_ids"] = [int(i) for i in exact]
+            if generate and self.rag.generator is not None:
+                out["answer"], out["generate_ms"] = self.rag.generator.answer(question, passages)
+        return out
+
 class Replay:
     """Offline mode: the same calls, answered from results/demo/ (written by app/snapshot.py)."""
     live = False
@@ -589,3 +686,27 @@ class Replay:
 
     def kb_ask(self, which: str, question: str, k: int = 5, generate: bool = True) -> dict:
         raise KeyError("Your documents need the live GPU dashboard.")
+
+    # many users: the saved router sweep (no live batch, no presenter question)
+    def router(self):
+        if getattr(self, "_router", None) is None:
+            self._router = load_router()
+        return self._router
+
+    def remeasure_router(self) -> dict:
+        raise KeyError("Re-measuring needs the live GPU dashboard.")
+
+    def crowd(self, n_users: int, mode: str = "auto", question: str | None = None, generate: bool = False,
+              k: int = 10, show: int = 5) -> dict:
+        """Offline: the router's decision and the saved measurements for this batch size (interpolated)."""
+        r = self.router()
+        if r is None:
+            raise KeyError("No saved router measurements (results/rag/router_sweep.csv).")
+        n = max(1, int(n_users))
+        choice = r.choose(n)
+        res = {e: {"batch_ms": v["batch_ms"], "qps": v["qps"], "recall10": v["recall10"]}
+               for e, v in choice["estimates"].items()}
+        return {"n": n, "mode": mode, "used": choice["engine"] if mode == "auto" else mode,
+                "router": choice["engine"], "reason": choice["reason"], "estimates": choice["estimates"],
+                "crossover": r.crossover(), "own_question": False, "results": res, "params": dict(r.param),
+                "replayed": True}

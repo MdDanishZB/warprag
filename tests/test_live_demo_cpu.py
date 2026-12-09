@@ -1,5 +1,5 @@
 """Live demo: the parts that need no GPU (GPU lock, adaptive search explorer, Ask-tab inspection,
-your-documents knowledge base).
+your-documents knowledge base, measured router with a simulated crowd).
 
 Runs with pytest on Kaggle, or as a plain script anywhere:  python3 tests/test_live_demo_cpu.py
 LiveLab is built without its constructor (no corpus, no GPU) and given fake engines.
@@ -550,6 +550,137 @@ def test_app_builds_the_live_documents_tab():
             lab.live = True                      # take the live code paths without a GPU
             lab.library_info = lambda lib=lib: lib
             assert isinstance(build_app(lab, s), gr.Blocks)
+
+
+# ------------------------------------------------------------------ phase 3: many users, measured router
+import pandas as pd  # noqa: E402
+
+from app.router import Router  # noqa: E402
+
+
+def _sweep(ad_recall=0.956, pl_recall=0.963):
+    """Shaped like the T4 numbers: adaptive pays ~1.2 ms per call, scans ~30% fewer vectors."""
+    rows = []
+    for b in (1, 4, 16, 64, 256, 1024, 4096):
+        for e, fixed, per_q, rec, par in (("plain", 0.35, 0.155, pl_recall, 40), ("adaptive", 1.4, 0.09, ad_recall, 5e-5)):
+            ms = fixed + per_q * b
+            rows.append({"engine": e, "param": par, "batch": b, "n_queries": max(512, 16 * b), "qps": b / ms * 1e3,
+                         "total_ms": ms, "lat_p50_ms": ms, "lat_p99_ms": ms * 1.3, "recall10": rec})
+    return pd.DataFrame(rows)
+
+
+def test_router_follows_the_measured_crossover():
+    r = Router(_sweep())
+    # adaptive wins once 1.4 + 0.09 b < 0.35 + 0.155 b, i.e. b > ~16: first measured size is 64
+    assert r.crossover() == 64
+    assert r.choose(1)["engine"] == "plain" and r.choose(4096)["engine"] == "adaptive"
+    assert "× the q/s of normal IVF" in r.choose(4096)["reason"]
+    assert r.param["plain"] == 40 and abs(r.recall["adaptive"] - 0.956) < 1e-9
+    e = r.estimate("adaptive", 100)            # between measured sizes: log-log interpolation
+    lo, hi = r.estimate("adaptive", 64)["qps"], r.estimate("adaptive", 256)["qps"]
+    assert lo < e["qps"] < hi and abs(e["batch_ms"] - 100 / e["qps"] * 1e3) < 1e-9
+
+
+def test_router_never_picks_an_engine_below_the_recall_target():
+    r = Router(_sweep(ad_recall=0.93))
+    assert r.choose(4096)["engine"] == "plain" and "not eligible" in r.choose(4096)["reason"]
+    assert r.crossover() is None
+    tight = Router(_sweep(), max_p99_ms=5.0)   # a latency limit removes adaptive IVF at big batches
+    assert tight.choose(4096)["engine"] == "plain"
+    none_ok = Router(_sweep(ad_recall=0.9, pl_recall=0.91))
+    assert "no engine meets" in none_ok.choose(64)["reason"]
+
+
+def _crowd_lab(n=64, dim=16):
+    rng = np.random.default_rng(0)
+    corpus = rng.normal(size=(300, dim)).astype(np.float32)
+    corpus /= np.linalg.norm(corpus, axis=1, keepdims=True)
+    q = corpus[rng.choice(300, n, replace=False)] + rng.normal(0, 0.01, (n, dim)).astype(np.float32)
+    exact = _NumpyExact()
+    exact.build(corpus)
+    gt = exact.search(q, 10)[1]
+
+    class Rag:
+        generator = None
+        passages = [{"id": i, "title": f"P{i}", "text": "t"} for i in range(300)]
+
+        def engine(self, name):
+            return exact
+
+    lab = _lab(_Overlap())
+    lab.rag = Rag()
+    lab.router = lambda r=Router(_sweep()): r
+    lab._crowd_questions = lambda: (q, gt)
+    lab._router_engine = lambda name: exact    # both "engines" exact on the CPU: recall 1, same results
+    return lab, corpus
+
+
+def test_crowd_serves_the_batch_and_reports_both_engines():
+    import baselines.common as bc
+    import rag.embed as re_
+    lab, corpus = _crowd_lab()
+    old = (bc.to_device, re_.embed_query)
+    bc.to_device, re_.embed_query = (lambda x: x), (lambda q: corpus[7:8].copy())
+    try:
+        x = lab.crowd(64, "auto")
+        assert x["n"] == 64 and x["router"] == "adaptive" and x["used"] == "adaptive" and x["crossover"] == 64
+        assert set(x["results"]) == {"plain", "adaptive"} and x["results"]["plain"]["recall10"] == 1.0
+        assert "passages" not in x and not x["own_question"]
+        one = lab.crowd(1, "auto")
+        assert one["used"] == "plain"
+        forced = lab.crowd(1, "adaptive", question="my question")
+        assert forced["used"] == "adaptive" and forced["router"] == "plain" and forced["own_question"]
+        assert forced["passages"][0]["id"] == 7 and forced["passages"][0]["exact"]
+        assert forced["results"]["plain"]["recall10"] is None        # only the presenter's question: no ground truth
+        assert lab.crowd(10_000, "auto")["n"] == 64                   # capped at the test set
+    finally:
+        bc.to_device, re_.embed_query = old
+
+
+def test_crowd_cards_line_and_chart():
+    from app import charts as C
+    from app.dashboard import crowd_cards, crowd_line
+    r = Router(_sweep())
+    res = {e: {"batch_ms": v["batch_ms"], "qps": v["qps"], "recall10": v["recall10"]}
+           for e, v in r.choose(1024)["estimates"].items()}
+    x = {"n": 1024, "mode": "plain", "used": "plain", "router": "adaptive", "reason": "r", "results": res,
+         "crossover": 64, "own_question": True}
+    cards = crowd_cards(x)
+    assert "1,024" in cards and "the router would pick adaptive IVF" in cards and "your question" in cards
+    assert "✓ the router's pick was the faster engine" in crowd_line(x) and "from 64 questions" in crowd_line(x)
+    fig = C.router_chart(r, 1024, "plain", res)
+    assert any("this run" in (t.name or "") for t in fig.data) and len(fig.data) >= 3
+
+
+def test_offline_router_tab_replays_the_saved_sweep():
+    import gradio as gr
+    import shutil
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_dashboard_cpu import HAVE_SIFT, RAG, SIFT
+    if not HAVE_SIFT:
+        return
+    from app.dashboard import build_app
+    from app.live import Replay
+    from app.results import Saved
+    os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+    old = os.environ.get("WARPRAG_RESULTS")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "sift1m").symlink_to(SIFT, target_is_directory=True)
+        shutil.copytree(RAG, root / "rag")                      # a copy: the test writes the sweep into it
+        _sweep().to_csv(root / "rag" / "router_sweep.csv", index=False)
+        os.environ["WARPRAG_RESULTS"] = tmp
+        try:
+            s = Saved("sift1m")
+            lab = Replay(s)
+            x = lab.crowd(4096, "auto")
+            assert x["replayed"] and x["used"] == "adaptive" and x["crossover"] == 64
+            assert isinstance(build_app(lab, s), gr.Blocks)
+        finally:
+            if old is None:
+                os.environ.pop("WARPRAG_RESULTS", None)
+            else:
+                os.environ["WARPRAG_RESULTS"] = old
 
 
 # ------------------------------------------------------------------ plain-script runner

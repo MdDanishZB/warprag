@@ -134,3 +134,23 @@ def test_uploaded_document_answers_from_its_own_page(lab, tmp_path):
     r = lab.kb_ask(uid, "Which is the largest planet?", 3, generate=False)
     assert r["passages"][0]["title"] == "planets, p. 2"
     assert r["search_ms"] < 5 and r["n_passages"] == info["passages"]
+
+
+@needs_corpus
+def test_router_sweep_and_crowd(lab):
+    """Router sweep on two batch sizes: equal-or-better recall for normal IVF; the crowd runs both engines
+    on a real batch and the presenter's question rides along."""
+    from app.router import Router
+    from baselines.common import to_device
+    from bench.router_sweep import sweep, test_questions
+    q, gt = test_questions(1024)
+    df = sweep(lab.rag.engine("warprag-ivf-adaptive"), to_device(q), gt, batches=(1, 1024), quick=True)
+    assert set(df["engine"]) == {"plain", "adaptive"} and len(df) == 4
+    r = Router(df, min_recall=0.0)
+    assert r.recall["plain"] >= r.recall["adaptive"] - 1e-9
+    assert r.choose(1)["engine"] == "plain"                       # the model's ~1 ms dominates one question
+    lab._router = r
+    x = lab.crowd(256, "auto", question="What causes the seasons on Earth?")
+    assert x["n"] == 256 and x["own_question"] and len(x["passages"]) == 5
+    assert all(v["qps"] > 0 and 0 < v["recall10"] <= 1 for v in x["results"].values())
+    lab._router = None                                            # back to the saved sweep for other tests
