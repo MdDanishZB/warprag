@@ -4,7 +4,7 @@
     python -m app.dashboard --share --no-llm   # live, retrieval only (saves GPU memory)
     python -m app.dashboard --offline          # no GPU: saved results + results/demo snapshot
 
-Eight tabs in presentation order: Overview, Ask WarpRAG, Benchmark race, Inside the GPU,
+Nine tabs in presentation order: Overview, Ask WarpRAG, Try adaptive search (live explorer), Benchmark race, Inside the GPU,
 Speed vs accuracy, Adaptive IVF (Contribution C), Scale, Under the hood. Every chart can be drawn from saved files, so the
 offline mode is a complete backup for presentation day.
 """
@@ -82,6 +82,7 @@ def pipeline_strip(p: dict | None) -> str:
 
 GUIDE = """<ol class="wr-guide">
 <li><b>Ask WarpRAG</b>: a real question answered from Wikipedia; watch how small the search slice is.</li>
+<li><b>Try adaptive search</b>: your question, live: which groups the model scans and why, vs normal IVF and exact search.</li>
 <li><b>Benchmark race</b>: CPU vs PyTorch vs FAISS vs our CUDA kernels on the same data, live.</li>
 <li><b>Inside the GPU</b>: which SM ran which block, and when: why load balancing matters.</li>
 <li><b>Speed vs accuracy</b>: turn one knob (nprobe) and see recall, time and the answer change.</li>
@@ -179,6 +180,51 @@ def adaptive_knob(a, batch: int, effort: int) -> tuple[float, str]:
                  f'<b>{r["qps"]:,.0f}</b> q/s · {r["avg_vectors"]:,.0f} vectors per question{cmp_}</div>')
 
 
+
+# ---------------------------------------------------------------- tab: try adaptive search (live explorer)
+def explorer_cards(x: dict) -> str:
+    k, ours, plain = x["k"], C.color("warprag-ivf-adaptive"), C.color("warprag-ivf-chunked")
+    saved = x["vectors_saved"]
+    vec = f"−{_pct(saved)}" if saved >= 0 else f"+{_pct(-saved)}"
+    return T.cards([
+        T.stat_card(vec, "<b>vectors scanned</b> by adaptive IVF vs normal IVF for this question",
+                    f"{x['vectors_adaptive']:,} vs {x['vectors_plain']:,} vectors", ours),
+        T.stat_card(f"{x['m_kernel']} vs {x['plain_nprobe']}", "groups scanned (adaptive vs normal IVF)",
+                    f"exact-search oracle needed {x['m_oracle']}{'+' if x['oracle_beyond'] else ''}", plain),
+        T.stat_card(f"{round(x['recall_adaptive'] * k)}/{k} vs {round(x['recall_plain'] * k)}/{k}",
+                    "of the exact top-10 found (adaptive vs normal IVF)", "recall@10, against exact search", T.GOOD),
+        T.stat_card(f"{x['lat_adaptive_ms']:.2f} vs {x['lat_plain_ms']:.2f}", "batch-1 latency (adaptive vs normal IVF)",
+                    "median of 20 production searches; the ~1 ms model pays off in batches, not here", T.WARN, "ms"),
+    ])
+
+
+def explorer_check(x: dict) -> str:
+    if x["decision_matches"]:
+        return (f'<div class="wr-ok">✓ This explanation reproduces the GPU kernel\'s decision: the cost rule keeps '
+                f'<b>{x["m_kernel"]}</b> groups, the same budget the fused policy kernel chose in the real search.</div>')
+    return T.note(f"⚠ The explanation's budget ({x['m_model']}) differs from the GPU kernel's ({x['m_kernel']}) "
+                  "for this question (a floating-point tie in the cost rule). The cards use the kernel's decision.")
+
+
+def explorer_story(x: dict) -> str:
+    return (f'<div class="wr-big">{T.esc(x["verdict"])}</div>'
+            '<div class="wr-caption">Two separate steps: <b>1.</b> the model (150 gradient-boosted trees, run in a '
+            'CUDA kernel) predicts how many true neighbours each group holds (bars); <b>2.</b> the cost rule keeps '
+            'groups, nearest first, while a predicted neighbour is worth more than λ × the vectors it costs '
+            '(dotted line; its peak is the budget). Diamonds are the truth from exact search. The <b>oracle</b> is '
+            'the shortest run of nearest groups holding all 10 exact neighbours (the minimum for this ranking).</div>')
+
+
+def _with_group(passages: list[dict]) -> list[dict]:
+    out = []
+    for p in passages:
+        q = dict(p)
+        if p.get("group_rank"):
+            q["title"] = f"{p.get('title', '')} · from group #{p['group_rank']}"
+        out.append(q)
+    return out
+
+
 # ---------------------------------------------------------------- app
 def build_app(lab, saved: Saved):
     import gradio as gr
@@ -259,6 +305,68 @@ def build_app(lab, saved: Saved):
             gr.HTML(T.takeaway("The vector search is a tiny slice of the total time; the language model "
                                "dominates. That is Amdahl's law: the faster search matters most when the "
                                "database grows to millions of passages or many users ask at once."))
+
+        # ============================================================ 1b try adaptive search (live)
+        with gr.Tab("Try adaptive search"):
+            gr.HTML(T.caption("Ask anything and watch the <b>learned model decide, on the GPU, how many groups of "
+                              "passages your question needs</b>, compared with normal IVF (the same number for "
+                              "everyone) and with exact search (the truth)."))
+            eq = lab.explorer_questions() if lab is not None and hasattr(lab, "explorer_questions") else []
+            if not eq:
+                gr.HTML(T.note("Needs a GPU with the RAG corpus (live), or a snapshot recorded with "
+                               "<code>python -m app.snapshot</code>."))
+            else:
+                ed = lab.adaptive_defaults()
+                lams = ed["lams"]
+                start = int(np.argmin([abs(np.log(l / ed["lam95"])) for l in lams])) + 1 if lams else 1
+                with gr.Row():
+                    ex_q = gr.Dropdown(eq, value=eq[0], allow_custom_value=live, scale=5,
+                                       label="Question" + (" (type your own)" if live else " (offline: recorded questions)"))
+                    ex_go = gr.Button("Explain the search", variant="primary", scale=1)
+                ex_eff = gr.Slider(1, max(len(lams), 2), step=1, value=start,
+                                   label="Effort: how much may the model scan? (λ = price of one vector; right = "
+                                         "cheaper vectors = more groups)")
+                ex_check = gr.HTML()
+                ex_cards = gr.HTML(T.note("Pick or type a question and press <b>Explain the search</b>."))
+                ex_plot = gr.Plot(show_label=False)
+                ex_story = gr.HTML()
+                with gr.Row():
+                    with gr.Column():
+                        gr.HTML("<h4 style='margin:0'>Adaptive IVF (ours)</h4>")
+                        ex_ad = gr.HTML()
+                    with gr.Column():
+                        gr.HTML("<h4 style='margin:0'>Normal IVF</h4>")
+                        ex_pl = gr.HTML()
+                    with gr.Column():
+                        gr.HTML("<h4 style='margin:0'>Exact search (truth)</h4>")
+                        ex_ex = gr.HTML()
+
+                def on_explain(q, eff):
+                    if not q:
+                        return "", T.note("Pick or type a question."), None, "", "", "", ""
+                    lam = lams[min(max(int(eff), 1), len(lams)) - 1] if lams else None
+                    try:
+                        x = lab.explain(q, lam)
+                    except KeyError as e:
+                        return "", T.note(str(e)), None, "", "", "", ""
+                    except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
+                        return "", T.note(f"The GPU search failed ({type(e).__name__}: {T.esc(str(e))[:200]})."), \
+                            None, "", "", "", ""
+                    ex_ids = set(x["exact_ids"])
+                    pas = x["passages"]
+                    return (explorer_check(x), explorer_cards(x), C.adaptive_explain(x), explorer_story(x),
+                            T.passages_html(_with_group(pas["adaptive"]), exact_ids=ex_ids),
+                            T.passages_html(_with_group(pas["plain"]), exact_ids=ex_ids),
+                            T.passages_html(_with_group(pas["exact"])))
+
+                ex_out = [ex_check, ex_cards, ex_plot, ex_story, ex_ad, ex_pl, ex_ex]
+                ex_go.click(on_explain, [ex_q, ex_eff], ex_out)
+                ex_q.input(on_explain, [ex_q, ex_eff], ex_out)
+                ex_eff.release(on_explain, [ex_q, ex_eff], ex_out)
+            gr.HTML(T.takeaway("Easy questions stop after a few groups, hard ones get more: the work follows the "
+                               "question. Compare <b>vectors scanned</b>, not just groups (groups differ in size). "
+                               "At batch 1 the model's ~1 ms makes adaptive IVF slower; its speed-up comes in "
+                               "batches (Adaptive IVF tab)."))
 
         # ============================================================ 2 race
         with gr.Tab("Benchmark race"):

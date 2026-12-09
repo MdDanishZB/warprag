@@ -1,0 +1,102 @@
+"""Live demo on the GPU (Kaggle T4): the Adaptive Search Explorer explains the real decision.
+
+Needs the RAG corpus (rag.build_corpus + rag.embed), the SQuAD questions (rag.queries) and the trained
+model (results/rag/adaptive_model.json); skipped otherwise.
+"""
+import numpy as np
+import pytest
+
+from conftest import requires_cupy
+
+pytestmark = requires_cupy
+
+K, NQ = 10, 512
+
+
+def _have_corpus() -> bool:
+    try:
+        from bench import paths
+        from rag.embed import embeddings_path
+        from rag.queries import queries_paths
+        return (embeddings_path().is_file() and queries_paths()["emb"].is_file()
+                and (paths.results_dir("rag") / "adaptive_model.json").is_file())
+    except Exception:
+        return False
+
+
+needs_corpus = pytest.mark.skipif(not _have_corpus(), reason="needs the RAG corpus, SQuAD questions and model")
+
+
+@pytest.fixture(scope="module")
+def corpus():
+    from rag.embed import embeddings_path
+    from rag.pipeline import ENGINE_FACTORIES
+    from rag.queries import queries_paths
+    emb = np.load(embeddings_path())
+    p = queries_paths()
+    q, gt = np.load(p["emb"])[:NQ], np.load(p["gt"])[:NQ, :K]      # first rows = SQuAD validation (test)
+    eng = ENGINE_FACTORIES["warprag-ivf-adaptive"]()
+    eng.build(emb)
+    return emb, q, gt, eng
+
+
+@needs_corpus
+@pytest.mark.parametrize("lam_scale", [0.2, 1.0, 5.0])
+def test_explanation_reproduces_the_kernel_decision(corpus, lam_scale):
+    """The explorer's path (context -> pair features -> tree kernel -> cost rule) gives the same budget as
+    the fused policy kernel in the real search, and the same vectors as AdaptiveIVF.work()."""
+    import cupy as cp
+    from app import explain as X
+    from engine import ops
+    _, q, _, base = corpus
+    pol = base.policy.with_lam(base.policy.lam * lam_scale)
+    eng = base.with_policy(pol)
+    Q = cp.asarray(q)
+    ctx = eng.context(Q, pol.k)
+    Xp = ctx.pair_X()
+    pred = cp.asnumpy(cp.clip(ops.tree_predict(Xp.reshape(-1, Xp.shape[2]), pol.trees), 0, 10)).reshape(len(q), -1)
+    sizes = cp.asnumpy(ctx.sizes_r)
+    m_explain = np.array([X.model_budget(pred[i], sizes[i], pol.lam, eng.p1, eng.P) for i in range(len(q))])
+    eng.search(Q, K)
+    m_kernel = cp.asnumpy(eng.last_m)
+    same = m_explain == m_kernel
+    assert same.mean() > 0.99, f"{(~same).sum()} of {len(q)} budgets differ"   # rare float ties only
+    w = eng.work(Q, K)
+    assert (w["lists"] == m_kernel).all()
+    v = np.array([X.vectors(sizes[i], m_kernel[i]) for i in range(len(q))])
+    assert (v == w["vectors"]).all()
+
+
+@needs_corpus
+def test_oracle_matches_a_direct_recomputation(corpus):
+    """m* from the explorer equals the furthest rank (+1) of a true neighbour's list, recomputed in NumPy."""
+    import cupy as cp
+    from app import explain as X
+    _, q, gt, eng = corpus
+    probes = eng.base.probe(cp.asarray(q), eng.P)
+    probes = cp.asnumpy(probes)
+    lov = cp.asnumpy(eng.list_of_vector())
+    for i in range(0, len(q), 7):
+        m, beyond = X.oracle(X.ranks(gt[i], lov, probes[i]), eng.P)
+        pos = {int(g): r for r, g in enumerate(probes[i])}
+        rk = [pos.get(int(lov[j]), eng.P) for j in gt[i]]
+        assert beyond == (max(rk) >= eng.P)
+        assert m == (eng.P if beyond else max(rk) + 1)
+
+
+@needs_corpus
+def test_live_explain_end_to_end():
+    """LiveLab.explain on a real question: consistent numbers, kernel decision reproduced."""
+    from app.live import LiveLab
+    lab = LiveLab(use_llm=False)
+    d = lab.adaptive_defaults()
+    for lam in (d["lams"][0], d["lam95"], d["lams"][-1]):
+        x = lab.explain("What causes the seasons on Earth?", lam)
+        assert x["p1"] <= x["m_kernel"] <= x["P"]
+        assert x["vectors_adaptive"] == sum(x["sizes"][:x["m_kernel"]])
+        assert x["vectors_plain"] == sum(x["sizes"][:x["plain_nprobe"]])
+        assert 0 <= x["recall_adaptive"] <= 1 and x["lat_adaptive_ms"] > 0
+        assert len(x["passages"]["exact"]) == 5
+    cheap = lab.explain("What causes the seasons on Earth?", d["lams"][0])
+    rich = lab.explain("What causes the seasons on Earth?", d["lams"][-1])
+    assert rich["m_kernel"] >= cheap["m_kernel"]

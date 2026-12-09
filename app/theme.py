@@ -54,6 +54,7 @@ footer {{ display: none !important; }}
   border-radius: 6px; font-size: 15px; color:{INK}; }}
 .wr-takeaway::before {{ content:"Takeaway  "; font-weight:700; color:{GOOD}; }}
 .wr-note {{ font-size: 12.5px; color:{MUTED}; }}
+.wr-ok {{ font-size: 13px; color:{GOOD}; border-left: 3px solid {GOOD}; padding: 4px 10px; }}
 
 /* stat cards */
 .wr-cards {{ display:grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }}

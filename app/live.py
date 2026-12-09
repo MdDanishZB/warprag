@@ -26,6 +26,7 @@ RACE_ORDER = ("numpy-flat-cpu", "torch-flat-gpu", "faiss-flat-gpu", "faiss-ivf-g
 IVF_NLIST, IVF_NPROBE, CHUNK = 256, 16, 128
 RACE_BATCH, RACE_QUERIES, CPU_QUERIES = 256, 1024, 256
 LAT_CALLS, CPU_LAT_CALLS = 100, 15
+EXPLAIN_TIMING, EXPLORER_SQUAD = 20, 10  # batch-1 timing repeats; SQuAD test questions offered
 
 
 def _wall_ms(fn, repeat: int) -> np.ndarray:
@@ -279,6 +280,100 @@ class LiveLab:
         return self._curve
 
 
+    # ---------------------------------------------------------------- 5 · adaptive search explorer
+    def explorer_questions(self) -> list[str]:
+        """Demo questions, then a few SQuAD test questions (the adaptive model never trained on them)."""
+        from app.snapshot import CANDIDATES
+
+        out = list(CANDIDATES)
+        try:
+            import json
+            from rag.queries import queries_paths
+
+            with queries_paths()["meta"].open() as f:
+                test = [json.loads(line)["question"] for line in f][:EXPLORER_SQUAD]
+            out += [q for q in test if q not in out]
+        except (OSError, KeyError, ValueError):
+            pass
+        return out
+
+    def adaptive_defaults(self) -> dict:
+        """λ values of the saved sweep (cheapest first), the model's λ for recall 0.95, and the normal-IVF
+        nprobe that reaches that recall on the test questions (from results/rag; fallbacks if missing)."""
+        if getattr(self, "_adef", None) is None:
+            from app.results import adaptive_headline, load_adaptive
+
+            eng = self.rag.engine("warprag-ivf-adaptive")
+            lam95 = float(eng.policy.lam)
+            lams, nprobe = [], 32
+            a = load_adaptive("rag")
+            if a is not None:
+                lams = sorted(float(x) for x in a.at(a.big, "gain")["param"].unique())[::-1]
+                nprobe = int(adaptive_headline(a).get("plain_nprobe") or nprobe)
+            if not lams:
+                lams = [float(x) for x in np.geomspace(1e-2, 1e-6, 15)]
+            self._adef = {"lams": lams, "lam95": lam95, "plain_nprobe": nprobe}
+        return self._adef
+
+    def _list_of(self):
+        if getattr(self, "_lov", None) is None:
+            self._lov = _ids(self.rag.engine("warprag-ivf-adaptive").list_of_vector())
+        return self._lov
+
+    @gpu_locked
+    def explain(self, question: str, lam: float | None = None, k: int = 10, show: int = 5) -> dict:
+        """One question through adaptive IVF, with the decision laid open (app/explain.py).
+
+        1. Decision path: coarse + round 1 (AdaptiveIVF.context), then the model's predicted neighbours
+           per candidate group (pair features -> tree kernel, the unfused path of Gain) and the cost rule.
+        2. The real search with the fused policy kernel; its budget (last_m) must equal step 1's.
+        3. Exact top-k (fused brute force) -> the oracle; normal IVF at the nprobe reaching recall 0.95.
+        4. Batch-1 latency of the production paths only (the explanation itself is never timed)."""
+        import cupy as cp
+
+        from app import explain as X
+        from baselines.common import to_device
+        from engine import ops
+        from rag.embed import embed_query
+
+        d = self.adaptive_defaults()
+        base_eng = self.rag.engine("warprag-ivf-adaptive")
+        pol = base_eng.policy.with_lam(d["lam95"] if lam is None else lam)
+        eng = base_eng.with_policy(pol)
+        qd = to_device(embed_query(question))
+
+        ctx = eng.context(qd, pol.k)                       # 1. what the policy sees
+        Xp = ctx.pair_X()
+        pred = cp.clip(ops.tree_predict(Xp.reshape(-1, Xp.shape[2]), pol.trees), 0, 10)
+        D, I = eng.search(qd, k)                           # 2. the real search (fused policy kernel)
+        m_kernel = int(eng.last_m[0])
+        De, Ie = self.rag.engine("warprag-fused").search(qd, k)   # 3. exact
+        ivf, nprobe = eng.base, d["plain_nprobe"]
+        Dp, Ip = ivf.search(qd, k, nprobe=nprobe)
+
+        exact_ids, ad_ids, plain_ids = _ids(Ie)[0], _ids(I)[0], _ids(Ip)[0]
+        probes = _ids(ctx.probes)[0]
+        x = X.build(probes=probes, sizes=_ids(ctx.sizes_r)[0], pred=_ids(pred), lam=pol.lam, p1=eng.p1,
+                    m_kernel=m_kernel, exact_ids=exact_ids, list_of=self._list_of(), adaptive_ids=ad_ids,
+                    plain_ids=plain_ids, plain_nprobe=nprobe)
+        x["lat_adaptive_ms"] = float(np.median(_wall_ms(lambda: eng.search(qd, k), EXPLAIN_TIMING)))  # 4.
+        x["lat_plain_ms"] = float(np.median(_wall_ms(lambda: ivf.search(qd, k, nprobe=nprobe), EXPLAIN_TIMING)))
+        x["question"], x["verdict"] = question, X.verdict(x)
+        rank_of = {int(g): r for r, g in enumerate(probes)}
+        lov = self._list_of()
+
+        def passages(Iq, Dq):
+            out = self._passages(Iq[:, :show], Dq[:, :show])
+            for p in out:
+                r = rank_of.get(int(lov[p["id"]]))
+                p["group_rank"] = None if r is None else r + 1
+            return out
+
+        x["passages"] = {"adaptive": passages(I, D), "plain": passages(Ip, Dp), "exact": passages(Ie, De)}
+        x["exact_ids"] = [int(i) for i in exact_ids[:show]]
+        return x
+
+
 class Replay:
     """Offline mode: the same calls, answered from results/demo/ (written by app/snapshot.py)."""
     live = False
@@ -290,6 +385,7 @@ class Replay:
         self.race_data = saved.snapshot("race.json") or {}
         self.qmeta = saved.snapshot("questions.json") or {}
         self.n = int(self.qmeta.get("n_passages", 0))
+        self.expl = saved.snapshot("explain_cache.json") or {}  # {question: {"lams": [...], "runs": [...]}}
 
     def available(self) -> bool:
         return bool(self.chat or self.race_data)
@@ -350,3 +446,20 @@ class Replay:
 
     def recall_curve(self) -> pd.DataFrame | None:
         return self.saved.snapshot("recall_curve.csv")
+
+    # explorer: recorded by app/snapshot.py for a few questions at a few λ values
+    def explorer_questions(self) -> list[str]:
+        return list(self.expl)
+
+    def adaptive_defaults(self) -> dict:
+        first = next(iter(self.expl.values()), {})
+        lams = sorted({float(r["lam"]) for c in self.expl.values() for r in c.get("runs", [])}, reverse=True)
+        return {"lams": lams, "lam95": first.get("lam95", lams[len(lams) // 2] if lams else 5e-5),
+                "plain_nprobe": first.get("plain_nprobe", 32)}
+
+    def explain(self, question: str, lam: float | None = None, k: int = 10, show: int = 5) -> dict:
+        c = self.expl.get(question)
+        if not c or not c.get("runs"):
+            raise KeyError("Offline mode: pick one of the recorded questions.")
+        lam = c.get("lam95") if lam is None else lam
+        return min(c["runs"], key=lambda r: abs(np.log(r["lam"] / lam)))

@@ -638,3 +638,52 @@ def adaptive_stages(profile: pd.DataFrame) -> go.Figure:
     for an in fig.layout.annotations:
         an.update(font=dict(size=13, color=INK))
     return style(fig, "Where the time goes in one search call", 360)
+
+
+# ---------------------------------------------------------------- live adaptive search explorer
+def adaptive_explain(x: dict) -> go.Figure:
+    """One question's adaptive decision (dict from app.explain.build): the 64 nearest groups in rank order,
+    the model's predicted neighbours per group (bars: chosen / skipped), the true neighbours from exact
+    search (markers), the budget, the oracle and normal IVF's nprobe, and the cost rule's score (right axis)."""
+    P, p1, m = x["P"], x["p1"], x["m_kernel"]
+    ranks = np.arange(1, P + 1)
+    ours, plain = color("warprag-ivf-adaptive"), color("warprag-ivf-chunked")
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_vrect(x0=0.5, x1=p1 + 0.5, fillcolor=LINE, opacity=0.6, line_width=0, layer="below",
+                  annotation_text="round 1", annotation_position="top left", annotation_font=dict(size=11, color=MUTED))
+    pr = np.array([np.nan if v is None else v for v in x["pred"]], dtype=float)
+    chosen = (ranks > p1) & (ranks <= m)
+    skipped = ranks > m
+    for mask, name, c in ((chosen, "predicted neighbours · scanned", ours),
+                          (skipped, "predicted neighbours · skipped", "#C9CED6")):
+        fig.add_bar(x=ranks[mask], y=pr[mask], name=name, marker=dict(color=c, line=dict(width=0)),
+                    customdata=np.array(x["sizes"])[mask],
+                    hovertemplate="group #%{x}: model predicts %{y:.2f} neighbours · %{customdata:,} vectors"
+                                  "<extra></extra>", secondary_y=False)
+    tr = np.array(x["true"], dtype=float)
+    hit = tr > 0
+    fig.add_scatter(x=ranks[hit], y=tr[hit], mode="markers", name="true neighbours (exact search)",
+                    marker=dict(symbol="diamond", size=11, color=INK, line=dict(color="white", width=1)),
+                    hovertemplate="group #%{x}: holds %{y:.0f} of the exact top-10<extra></extra>", secondary_y=False)
+    t = np.arange(len(x["score"]))
+    sc = np.array(x["score"])
+    fig.add_scatter(x=p1 + t + 0.5, y=sc, mode="lines", name="cost rule: predicted − λ × vectors",
+                    line=dict(color=ACCENT, width=2, dash="dot"),
+                    hovertemplate="scan %{customdata} groups: score %{y:.2f}<extra></extra>",
+                    customdata=p1 + t, secondary_y=True)
+    best = int(np.argmax(sc))
+    fig.add_scatter(x=[p1 + best + 0.5], y=[sc[best]], mode="markers", showlegend=False,
+                    marker=dict(color=ACCENT, size=10), hoverinfo="skip", secondary_y=True)
+    lines = [(m, f"model's budget: {m}", ours, "solid"),
+             (x["m_oracle"], f"exact-search oracle: {x['m_oracle']}{'+' if x['oracle_beyond'] else ''}", INK, "dash"),
+             (x["plain_nprobe"], f"normal IVF: {x['plain_nprobe']}", plain, "dash")]
+    ymax = float(np.nanmax(np.concatenate([np.nan_to_num(pr, nan=0.0), tr, [1.0]])))
+    for i, (pos, label, c, d) in enumerate(lines):
+        fig.add_vline(x=pos + 0.5, line=dict(color=c, width=2.5, dash=d))
+        fig.add_annotation(x=pos + 0.5, y=ymax * (1.18 - 0.11 * i), text=label, showarrow=False, xanchor="left",
+                           xshift=4, font=dict(size=12, color=c), bgcolor="rgba(255,255,255,0.85)", yref="y")
+    fig.update_xaxes(title="the 64 nearest groups, nearest first (rank)", range=[0.4, P + 0.6], dtick=4)
+    fig.update_yaxes(title="neighbours in the group", range=[0, ymax * 1.28], secondary_y=False)
+    fig.update_yaxes(title="cost-rule score", showgrid=False, secondary_y=True)
+    fig.update_layout(barmode="overlay", bargap=0.15, legend=dict(orientation="h", y=-0.22, x=0))
+    return style(fig, f"Which groups were worth scanning? (λ = {x['lam']:.2g})", 460)
