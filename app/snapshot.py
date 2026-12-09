@@ -1,19 +1,18 @@
-"""Record everything the offline dashboard replays (run once on a GPU, ~5-10 minutes).
+"""Record what the offline dashboard replays (run once on a GPU, ~5 minutes).
 
     python -m app.snapshot            # needs the RAG corpus + embeddings (rag.build_corpus, rag.embed)
     python -m app.snapshot --no-llm   # skip answers (faster, smaller)
 
 Writes results/demo/:
-    questions.json       every candidate question with its recall at each nprobe; "validated"
-                         ones are where a small nprobe visibly changes the passages and nprobe 16
-                         recovers the exact result (used by the Speed vs accuracy tab)
-    quality_cache.json   passages, recall, search time and answer for validated questions x nprobe
-    chat_cache.json      answers, passages and per-engine search times for the demo questions
+    questions.json       when and where the snapshot was recorded (GPU, corpus size)
+    chat_cache.json      Ask WarpRAG: answer, and per engine the passages, search time and inspection
+                         (exact-search marks, IVF group per passage) for the demo questions
+    explain_cache.json   Try adaptive search: the explorer for a few questions at several λ values
     race.json            both benchmark races on the corpus
-    recall_curve.csv     recall@10 and single-query time vs nprobe over 512 queries
     timeline_live_*.csv  SM timelines of the scan on the corpus (balanced and skewed index)
     list_sizes_live_*.csv
-    pipeline.json        one end-to-end timing (embed / search / generate) for the Overview tab
+The Many users tab replays results/rag/router_sweep.csv (bench.router_sweep); Your documents needs the GPU.
+Download results/demo/ after the run and commit it: it is the presentation-day backup (--offline).
 """
 from __future__ import annotations
 
@@ -60,8 +59,9 @@ CANDIDATES = [
     "What do pandas eat?",
     "How are glaciers formed?",
 ]
-CHAT_QUESTIONS = 8    # chat cache: the first validated questions, then the first candidates
-MAX_VALIDATED = 5
+CHAT_QUESTIONS = 8      # Ask WarpRAG: the first demo questions
+EXPLAIN_QUESTIONS = 6   # Try adaptive search: demo questions, then SQuAD test questions
+EXPLAIN_LAMS = 5        # λ positions recorded per explorer question (plus the model's own λ)
 K = 5
 
 
@@ -69,72 +69,57 @@ def _jsonable(r: dict) -> dict:
     return {k: (float(v) if hasattr(v, "item") else v) for k, v in r.items()}
 
 
+def explain_lams(lams: list[float], lam95: float, n: int = EXPLAIN_LAMS) -> list[float]:
+    """n λ values spread over the sweep (cheapest first), always including the model's λ for recall 0.95."""
+    import numpy as np
+    if not lams:
+        return [lam95]
+    idx = {int(round(i)) for i in np.linspace(0, len(lams) - 1, n)}
+    idx.add(int(np.argmin([abs(np.log(l / lam95)) for l in lams])))
+    return [lams[i] for i in sorted(idx)]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-llm", action="store_true")
     a = ap.parse_args()
 
-    from app.live import NPROBES, LiveLab
+    from app.live import LiveLab
 
     out = paths.results_dir("demo")
     lab = LiveLab(use_llm=not a.no_llm)
     gen = not a.no_llm
     print(f"corpus: {lab.n:,} passages, {lab.dim}-d; engines: {lab.engines()}", flush=True)
+    lab.ask(CANDIDATES[0], lab.engines()[0], K, generate=gen)  # warm-up: compile kernels, load models
 
-    # warm-up: compile kernels, load models
-    lab.ask(CANDIDATES[0], lab.engines()[0], K, generate=gen)
-    lab.quality(CANDIDATES[0], 16, K, generate=False)
-
-    # 1. validate questions: recall@5 of IVF vs exact at each nprobe (retrieval only)
-    profiles = []
-    for q in CANDIDATES:
-        rec = {p: lab.quality(q, p, K, generate=False)["recall"] for p in NPROBES}
-        validated = rec[1] <= 0.6 and rec[16] >= 1.0
-        profiles.append({"question": q, "recall_by_nprobe": {str(p): r for p, r in rec.items()},
-                         "validated": validated})
-        print(f"  {'✓' if validated else ' '} {q:<52} " + " ".join(f"{p}:{r:.1f}" for p, r in rec.items()), flush=True)
-    good = sorted([p for p in profiles if p["validated"]], key=lambda p: p["recall_by_nprobe"]["1"])
-    if len(good) < 2:  # fall back to the questions most affected by nprobe, still marked unvalidated
-        good = sorted(profiles, key=lambda p: (p["recall_by_nprobe"]["1"], -p["recall_by_nprobe"]["16"]))[:3]
-    chosen = [p["question"] for p in good[:MAX_VALIDATED]]
     meta = {"created": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "gpu": lab.label().split(" · ")[0],
-            "n_passages": lab.n, "dim": lab.dim, "k": K, "nprobes": list(NPROBES),
-            "rule": "validated = recall@5 <= 0.6 at nprobe 1 and = 1.0 at nprobe 16 (IVF vs exact)",
-            "questions": profiles}
+            "n_passages": lab.n, "dim": lab.dim, "k": K, "questions": []}
     (out / "questions.json").write_text(json.dumps(meta, indent=1))
 
-    # 2. quality cache for the chosen questions
-    qual = {}
-    for q in chosen:
-        by = {}
-        exact = None
-        for p in NPROBES:
-            r = lab.quality(q, p, K, generate=gen)
-            exact = r["exact"]
-            by[str(p)] = {k: r[k] for k in ("ivf", "search_ms", "recall", "answer", "generate_ms")}
-        qual[q] = {"exact": exact, "by_nprobe": by}
-        print(f"  quality cached: {q}", flush=True)
-    (out / "quality_cache.json").write_text(json.dumps(qual, indent=1))
-
-    # 3. chat cache
-    chat_qs = (chosen + [c for c in CANDIDATES if c not in chosen])[:CHAT_QUESTIONS]
+    # 1. Ask WarpRAG: one answer per question, every engine's passages + inspection
     chat = {}
-    for q in chat_qs:
+    for q in CANDIDATES[:CHAT_QUESTIONS]:
         main_r = lab.ask(q, "warprag-fused", K, generate=gen)
         engines = {}
         for e in lab.engines():
             r = lab.ask(q, e, K, generate=False)
-            engines[e] = {"passages": r["passages"], "search_ms": r["search_ms"]}
+            engines[e] = {"passages": r["passages"], "search_ms": r["search_ms"], "inspect": r.get("inspect")}
         chat[q] = {"answer": main_r["answer"], "generate_ms": main_r["generate_ms"], "embed_ms": main_r["embed_ms"],
                    "engines": engines, "compare": lab.compare(q, K)}
         print(f"  chat cached: {q}", flush=True)
     (out / "chat_cache.json").write_text(json.dumps(chat, indent=1))
-    r0 = lab.ask(chat_qs[0], "warprag-fused", K, generate=gen)
-    (out / "pipeline.json").write_text(json.dumps({
-        "question": chat_qs[0], "engine": "warprag-fused", "n_passages": lab.n,
-        "embed_ms": r0["embed_ms"], "search_ms": r0["search_ms"], "generate_ms": r0["generate_ms"]}, indent=1))
 
-    # 4. races
+    # 2. Try adaptive search: the explorer at a few λ values
+    d = lab.adaptive_defaults()
+    lams = explain_lams(d["lams"], d["lam95"])
+    expl = {}
+    for q in lab.explorer_questions()[:EXPLAIN_QUESTIONS]:
+        runs = [lab.explain(q, lam) for lam in lams]
+        expl[q] = {"lam95": d["lam95"], "plain_nprobe": d["plain_nprobe"], "runs": runs}
+        print(f"  explorer cached: {q} (budgets {[r['m_kernel'] for r in runs]})", flush=True)
+    (out / "explain_cache.json").write_text(json.dumps(expl, indent=1))
+
+    # 3. races
     race = {"note": f"{lab.n:,} passages × {lab.dim}-d, {lab.label().split(' · ')[0]}"}
     for kind in ("throughput", "latency"):
         rows = []
@@ -143,8 +128,7 @@ def main() -> None:
         race[kind] = [_jsonable(r) for r in rows]
     (out / "race.json").write_text(json.dumps(race, indent=1))
 
-    # 5. recall curve and SM timelines
-    lab.recall_curve().to_csv(out / "recall_curve.csv", index=False)
+    # 4. SM timelines
     for clustering in ("kmeans", "skewed"):
         t = lab.timeline(clustering)
         t["naive"].to_csv(out / f"timeline_live_{clustering}_naive.csv", index=False)
@@ -152,7 +136,6 @@ def main() -> None:
         pd.DataFrame({"list": range(len(t["sizes"])), "size": t["sizes"]}).to_csv(
             out / f"list_sizes_live_{clustering}.csv", index=False)
     print(f"wrote {sorted(p.name for p in out.iterdir())}")
-    print(f"validated questions: {chosen}")
 
 
 if __name__ == "__main__":

@@ -625,6 +625,8 @@ class Replay:
         r = {"passages": e["passages"][:k], "embed_ms": c["embed_ms"], "search_ms": e["search_ms"],
              "answer": c["answer"] if generate else "(answer generation is off)",
              "generate_ms": c["generate_ms"] if generate else 0.0, "n_passages": self.n, "engine": engine}
+        if e.get("inspect"):
+            r["inspect"] = e["inspect"]
         r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
         return r
 

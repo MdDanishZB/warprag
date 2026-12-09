@@ -311,16 +311,22 @@ computed from the CSVs, so a re-run updates the whole dashboard.
 
 **Modes.**
 - **Live** (`python -m app.dashboard --share`, Kaggle T4): everything runs on the GPU. Add `--no-llm` if memory is tight.
-- **Offline** (`python -m app.dashboard --offline`): no GPU. It reads `results/sift1m/` and replays `results/demo/`.
-  Live mode also falls back to offline if the GPU or the corpus is missing.
+  It first **warms up** (`app/warmup.py`: builds every index, compiles the kernels, loads the models, runs the
+  explorer and router once) and prints a system check; the same checklist is in the dashboard's *System check*
+  panel, with a Re-check button. `--no-warmup` skips it.
+- **Offline** (`python -m app.dashboard --offline`): no GPU. It reads the saved results and replays `results/demo/`
+  (recorded questions only; Your documents needs the GPU). Live mode also falls back to offline if the GPU or the
+  corpus is missing. Every live tab shows a message instead of crashing if a GPU call fails mid-demo.
 
-**On Kaggle (T4, interactive session).** After the setup and RAG corpus cells, run the Phase 6 cells of
-`kaggle_runner.ipynb`:
-1. Tests.
-2. `python -m app.snapshot` (~5-10 min). It writes `results/demo/`: validated questions, answers, both races, live SM timelines, the recall curve.
-3. The live dashboard.
+**On Kaggle (T4, interactive session).** Run the notebook's last section, *Live demo (presentation day)*, after
+the setup, RAG corpus and C3 cells:
+1. *(optional)* `python -m rag.library build --name library <books>` for the Your documents tab.
+2. `python -m bench.router_sweep` (~1 min) for the Many users tab.
+3. `python -m app.snapshot` (~5 min): answers and inspection for the Ask tab, the explorer at several λ values,
+   both races, live SM timelines.
+4. The live dashboard (warm-up, then the link).
 
-Download `results/demo/` and commit it, so the offline backup works anywhere.
+Download `results/demo/` and `results/rag/router_sweep.csv` and commit them, so the offline backup works anywhere.
 
 **Backup on presentation day.** `notebooks/kaggle_dashboard_offline.ipynb` runs offline mode on a CPU session
 (no GPU quota). Locally:

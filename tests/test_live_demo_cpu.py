@@ -1,5 +1,6 @@
 """Live demo: the parts that need no GPU (GPU lock, adaptive search explorer, Ask-tab inspection,
-your-documents knowledge base, measured router with a simulated crowd).
+your-documents knowledge base, measured router with a simulated crowd,
+warm-up / system check, snapshot replay).
 
 Runs with pytest on Kaggle, or as a plain script anywhere:  python3 tests/test_live_demo_cpu.py
 LiveLab is built without its constructor (no corpus, no GPU) and given fake engines.
@@ -676,6 +677,119 @@ def test_offline_router_tab_replays_the_saved_sweep():
             x = lab.crowd(4096, "auto")
             assert x["replayed"] and x["used"] == "adaptive" and x["crossover"] == 64
             assert isinstance(build_app(lab, s), gr.Blocks)
+        finally:
+            if old is None:
+                os.environ.pop("WARPRAG_RESULTS", None)
+            else:
+                os.environ["WARPRAG_RESULTS"] = old
+
+
+# ------------------------------------------------------------------ phase 4: warm-up, system check, snapshot replay
+class _WarmLab:
+    """Just enough of LiveLab for warm_up(); records what was built."""
+    live = True
+
+    def __init__(self, fail_explain=False, router=True, library=False):
+        self.built, self.fail_explain = [], fail_explain
+        self._router = Router(_sweep()) if router else None
+        self._library = library
+
+        class Rag:
+            generator = None
+            engine_errors = {"faiss-flat-gpu": "faiss missing"}
+        self.rag = Rag()
+
+    def engines(self):
+        return ["warprag-fused", "warprag-ivf-adaptive"]
+
+    def ask(self, q, e, k, generate=False):
+        self.built.append(e)
+        return {"generate_ms": 0.0}
+
+    def explain(self, q, lam=None):
+        if self.fail_explain:
+            raise RuntimeError("kernel launch failed")
+        return {"decision_matches": True, "m_kernel": 11, "m_oracle": 14}
+
+    def router(self):
+        return self._router
+
+    def crowd(self, n, mode):
+        self.built.append(f"crowd{n}")
+
+    def library_info(self):
+        return {"docs": 2, "pages": 2000, "passages": 5000} if self._library else None
+
+    def kb_ask(self, which, q, k, generate=False):
+        self.built.append("library")
+
+    def ground_truth(self):
+        self.built.append("gt")
+
+    def _race_engine(self, name):
+        self.built.append(name)
+
+    def _ivf(self, c):
+        self.built.append(c)
+
+
+def test_warmup_builds_everything_and_never_stops_on_a_failure():
+    from app.warmup import FAIL, OK, WARN, summary, warm_up
+    lab = _WarmLab(fail_explain=True)
+    checks = {c.name: c for c in warm_up(lab)}
+    assert checks["GPU"].status == FAIL                      # no CuPy on this machine: reported, not raised
+    assert checks["Adaptive search explorer"].status == FAIL and "kernel launch failed" in checks["Adaptive search explorer"].detail
+    assert checks["Search engines (kernels compiled)"].status == WARN and "faiss-flat-gpu" in checks["Search engines (kernels compiled)"].detail
+    assert checks["Language model"].status == WARN and checks["Router (Many users)"].status == OK
+    assert checks["Your documents library"].status == WARN
+    assert {"warprag-fused", "warprag-ivf-adaptive", "crowd64", "gt", "kmeans", "skewed"} <= set(lab.built)
+    assert lab.health and summary(lab.health) == "something failed: see below"
+    quick = _WarmLab(router=False, library=True)
+    names = [c.name for c in warm_up(quick, quick=True)]
+    assert "Benchmark race engines" not in names and "library" in quick.built
+    assert {c.name: c for c in quick.health}["Router (Many users)"].status == WARN
+
+
+def test_system_check_panel():
+    from app.dashboard import health_html
+    from app.results import Saved
+    from app.warmup import warm_up
+    lab = _WarmLab()
+    label, table = health_html(lab, Saved("sift1m"))
+    assert "skipped" in label and "Re-check" in table
+    warm_up(lab, quick=True)
+    label, table = health_html(lab, Saved("sift1m"))
+    assert label.startswith("System check:") and "Router (Many users)" in table and "✓" in table
+
+
+def test_snapshot_lambda_positions_include_the_models_own():
+    from app.snapshot import explain_lams
+    lams = [float(x) for x in np.geomspace(1e-2, 1e-6, 15)]
+    got = explain_lams(lams, 5.18e-5)
+    assert lams[0] in got and lams[-1] in got and len(got) in (5, 6)
+    assert min(abs(np.log(l / 5.18e-5)) for l in got) < 0.4
+    assert got == sorted(got, reverse=True)                # cheapest first, like the slider
+    assert explain_lams([], 3e-5) == [3e-5]
+
+
+def test_offline_ask_replays_the_recorded_inspection():
+    import json
+    from app.live import Replay
+    from app.results import Saved
+    ins = X.inspect([{"id": 3, "title": "A", "text": "t", "distance": 0.1}], [3, 4], _list_of(), PROBES, 6, 20)
+    chat = {"q": {"answer": "a [1]", "generate_ms": 900.0, "embed_ms": 8.0, "compare": [],
+                  "engines": {"warprag-ivf-adaptive": {"passages": ins["passages"], "search_ms": 1.7, "inspect": ins},
+                              "warprag-fused": {"passages": ins["passages"], "search_ms": 0.9}}}}
+    old = os.environ.get("WARPRAG_RESULTS")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "demo").mkdir()
+        (Path(tmp) / "demo" / "chat_cache.json").write_text(json.dumps(chat))
+        os.environ["WARPRAG_RESULTS"] = tmp
+        try:
+            r = Replay(Saved("sift1m"))
+            assert r.ask("q", "warprag-ivf-adaptive")["inspect"]["groups_scanned"] == 6
+            assert "inspect" not in r.ask("q", "warprag-fused")
+            assert "warprag-ivf-adaptive" in r.engines()
         finally:
             if old is None:
                 os.environ.pop("WARPRAG_RESULTS", None)

@@ -243,6 +243,40 @@ def crowd_line(x: dict) -> str:
 C_ENGINE = {"plain": "warprag-ivf-chunked", "adaptive": "warprag-ivf-adaptive"}
 
 
+
+
+def gpu_error(e: Exception) -> str:
+    """What the presenter sees when a live GPU call fails mid-demo."""
+    return T.note(f"⚠ The live GPU call failed ({type(e).__name__}: {T.esc(str(e))[:200]}). Try again; if it keeps "
+                  "failing, restart the dashboard, or start it with --offline to replay the recorded snapshot.")
+
+
+# ---------------------------------------------------------------- system check (warm-up results)
+def health_html(lab, saved: Saved) -> tuple[str, str]:
+    """(accordion label, table) from the warm-up checklist (live) or the offline backup's state."""
+    from app.warmup import FAIL, MARK, OK, WARN, Check, snapshot_check, summary
+
+    if getattr(lab, "live", False):
+        checks = getattr(lab, "health", None)
+        if not checks:
+            return "System check: warm-up skipped", T.note("Warm-up was skipped (--no-warmup): the first click on "
+                                                          "each tab builds its engines. Press Re-check to run it now.")
+    else:
+        st, detail = snapshot_check(saved)
+        r = lab.router() if lab is not None and hasattr(lab, "router") else None
+        checks = [Check("Mode", WARN, "offline replay: recorded questions only; documents and the explorer's free "
+                        "text need the live GPU dashboard"),
+                  Check("Offline backup", st, detail),
+                  Check("Router (Many users)", OK if r is not None else WARN,
+                        "saved sweep loaded" if r is not None else "no results/rag/router_sweep.csv")]
+    color = {OK: T.GOOD, WARN: "#b7791f", FAIL: T.WARN}
+    rows = "".join(f'<tr><td style="color:{color[c.status]};font-weight:700">{MARK[c.status]}</td><td>{T.esc(c.name)}</td>'
+                   f'<td>{T.esc(c.detail)}</td><td>{f"{c.seconds:.1f} s" if c.seconds >= 0.05 else ""}</td></tr>'
+                   for c in checks)
+    return (f"System check: {summary(checks)}",
+            f'<table class="wr-table wr-checks"><tr><th></th><th>check</th><th>result</th><th>time</th></tr>{rows}</table>')
+
+
 # ---------------------------------------------------------------- app
 def build_app(lab, saved: Saved):
     import gradio as gr
@@ -256,6 +290,19 @@ def build_app(lab, saved: Saved):
 
     with gr.Blocks(title="WarpRAG Performance Lab") as demo:
         gr.HTML(T.header(live, detail))
+        h_label, h_table = health_html(lab, saved)
+        with gr.Accordion(h_label, open=False) as h_box:
+            h_html = gr.HTML(h_table)
+            if live:
+                h_btn = gr.Button("Re-check (≈10 s; skips the race and timeline indexes)", size="sm")
+
+                def on_recheck():
+                    from app.warmup import warm_up
+                    warm_up(lab, quick=True)
+                    lbl, tbl = health_html(lab, saved)
+                    return gr.update(label=lbl), tbl
+
+                h_btn.click(on_recheck, None, [h_box, h_html])
 
         # ============================================================ 1 ask
         with gr.Tab("Ask WarpRAG"):
@@ -288,9 +335,11 @@ def build_app(lab, saved: Saved):
                     if not q:
                         return "", T.note("Pick or type a question."), None, ""
                     try:
-                        r = lab.ask(q, eng, int(kk), bool(g))
+                        r = lab.ask(q[:QUESTION_MAX], eng, int(kk), bool(g))
                     except KeyError as e:
                         return "", T.note(str(e)), None, ""
+                    except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
+                        return "", gpu_error(e), None, ""
                     head = (f'<div class="wr-big">Searched <b>{r["n_passages"]:,}</b> passages in '
                             f'<b>{T.fmt_ms(r["search_ms"])}</b> with {C.pretty(eng)}</div>')
                     ins = r.get("inspect") or {}
@@ -303,7 +352,11 @@ def build_app(lab, saved: Saved):
                             T.passages_html(shown, exact_ids=ex_ids))
 
                 def on_cmp(q):
-                    rows = lab.compare(q) if q else []
+                    try:
+                        rows = lab.compare(q[:QUESTION_MAX]) if q else []
+                    except Exception as e:  # noqa: BLE001
+                        gr.Warning(f"Compare failed: {type(e).__name__}: {e}")
+                        rows = []
                     return gr.update(value=C.engine_compare(rows), visible=True)
 
                 ask.click(on_ask, [question, engine, k, gen], [big, answer, amdahl, passages])
@@ -459,8 +512,13 @@ def build_app(lab, saved: Saved):
 
                 def run_race(kind):
                     metric = "qps" if kind == "throughput" else "lat_p50_ms"
-                    for rows, msg, total in lab.race(kind):
-                        yield msg, C.race_bars(rows, metric, total)
+                    rows, total = [], None
+                    try:
+                        for rows, msg, total in lab.race(kind):
+                            yield msg, C.race_bars(rows, metric, total)
+                    except Exception as e:  # noqa: BLE001 - show what was measured before the failure
+                        yield (f"The race stopped: {type(e).__name__}: {str(e)[:200]}. Restart the dashboard, or "
+                               "use --offline to replay the snapshot."), C.race_bars(rows, metric, total)
 
                 def race_throughput():
                     yield from run_race("throughput")
@@ -505,7 +563,10 @@ def build_app(lab, saved: Saved):
             def show_timeline(source, index):
                 clustering = "skewed" if index.startswith("skewed") else "kmeans"
                 if source.startswith("Live"):
-                    t = lab.timeline(clustering)
+                    try:
+                        t = lab.timeline(clustering)
+                    except Exception as e:  # noqa: BLE001
+                        return gpu_error(e), C.empty("no data"), C.empty("no data")
                     if t is None:
                         return T.note("No live timeline in this snapshot."), C.empty("no data"), C.empty("no data")
                     n, c, sizes = t["naive"], t["chunked"], t["sizes"]
@@ -719,10 +780,15 @@ def main() -> None:
     ap.add_argument("--no-llm", action="store_true", help="live mode without answer generation")
     ap.add_argument("--dataset", default="sift1m", help="which results/<dataset> to show")
     ap.add_argument("--port", type=int, default=7860)
+    ap.add_argument("--no-warmup", action="store_true", help="live mode: skip building and compiling everything first")
     a = ap.parse_args()
 
     saved = Saved(a.dataset)
     lab = make_lab(a.offline, not a.no_llm, saved)
+    if getattr(lab, "live", False) and not a.no_warmup:
+        from app.warmup import print_checks, warm_up
+        print("Warming up (indexes, kernels, models) before the link opens ...", flush=True)
+        print_checks(warm_up(lab))
     demo = build_app(lab, saved)
     demo.queue(default_concurrency_limit=1)  # one GPU: run requests one at a time
     demo.launch(share=a.share, server_port=a.port, theme=T.theme(), css=T.CSS, js=T.FORCE_LIGHT_JS,

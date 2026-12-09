@@ -58,6 +58,7 @@ footer {{ display: none !important; }}
 .wr-sources {{ list-style:none; margin:10px 0 0; padding:8px 0 0; border-top:1px solid {LINE}; font-size:12.5px;
   color:{MUTED}; display:flex; flex-wrap:wrap; gap:4px 14px; }}
 .wr-sources li.used {{ color:{INK}; font-weight:700; }}
+.wr-checks td, .wr-checks th {{ text-align:left !important; }}
 .wr-ok {{ font-size: 13px; color:{GOOD}; border-left: 3px solid {GOOD}; padding: 4px 10px; }}
 
 /* stat cards */
