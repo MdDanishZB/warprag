@@ -15,6 +15,8 @@ from __future__ import annotations
 import functools
 import threading
 import time
+import uuid
+from collections import OrderedDict
 
 import numpy as np
 import pandas as pd
@@ -27,6 +29,7 @@ RACE_ORDER = ("numpy-flat-cpu", "torch-flat-gpu", "faiss-flat-gpu", "faiss-ivf-g
 IVF_NLIST, IVF_NPROBE, CHUNK = 256, 16, 128
 RACE_BATCH, RACE_QUERIES, CPU_QUERIES = 256, 1024, 256
 LAT_CALLS, CPU_LAT_CALLS = 100, 15
+LIBRARY_NAME, MAX_UPLOADS, KB_TIMING = "library", 2, 7  # saved library name; uploads kept on the GPU
 EXPLAIN_TIMING, EXPLORER_SQUAD = 20, 10  # batch-1 timing repeats; SQuAD test questions offered
 
 
@@ -80,6 +83,16 @@ class LiveLab:
         self._ivf_variants: dict = {}
         self._curve = None
         self._race_engines: dict = {}
+        self._uploads: OrderedDict = OrderedDict()  # upload id -> KnowledgeBase (per browser session)
+        self.library = None                         # knowledge base 2: books indexed with rag.library build
+        try:
+            from rag.library import load_kb
+
+            kb = load_kb(LIBRARY_NAME)
+            if kb is not None:
+                self.library = self._attach(kb)
+        except Exception as e:  # noqa: BLE001 - the Wikipedia demo must start even if the library is broken
+            print(f"Library knowledge base not loaded ({type(e).__name__}: {e})")
 
     # ---------------------------------------------------------------- basics
     def label(self) -> str:
@@ -410,6 +423,73 @@ class LiveLab:
         return x
 
 
+    # ---------------------------------------------------------------- 6 · your documents (knowledge base 2)
+    def _attach(self, kb):
+        """Give a knowledge base its GPU searcher: WarpRAG fused exact search (no index to train)."""
+        from engine.fused import CudaFusedBruteForce
+
+        t0 = time.perf_counter()
+        eng = CudaFusedBruteForce()
+        eng.build(kb.emb)
+        from bench.timer import synchronize
+        synchronize()
+        kb.timings["gpu_build_s"] = time.perf_counter() - t0
+        kb.engine = eng
+        return kb
+
+    def library_info(self) -> dict | None:
+        return None if self.library is None else {**self.library.summary(), "doc_list": self.library.docs}
+
+    @gpu_locked
+    def kb_upload(self, path: str) -> tuple[str, dict]:
+        """Index one uploaded document (live, within rag.library.UPLOAD_LIMITS); returns (upload id, summary).
+        Keeps the MAX_UPLOADS most recent uploads on the GPU; older ones must be uploaded again."""
+        from rag.library import UPLOAD_LIMITS, build_kb
+
+        kb = self._attach(build_kb("upload", [path], limits=UPLOAD_LIMITS))
+        uid = uuid.uuid4().hex
+        self._uploads[uid] = kb
+        while len(self._uploads) > MAX_UPLOADS:
+            self._uploads.popitem(last=False)
+        return uid, {**kb.summary(), "doc_list": kb.docs}
+
+    def _kb(self, which: str):
+        if which == "library":
+            if self.library is None:
+                raise KeyError("No library is loaded: build it with python -m rag.library build (see the notebook).")
+            return self.library
+        kb = self._uploads.get(which)
+        if kb is None:
+            raise KeyError("That upload is no longer on the GPU (only the latest uploads are kept): upload it again.")
+        self._uploads.move_to_end(which)
+        return kb
+
+    @gpu_locked
+    def kb_ask(self, which: str, question: str, k: int = 5, generate: bool = True) -> dict:
+        """Ask a knowledge base ('library' or an upload id): embed, exact GPU search, answer from the passages."""
+        from baselines.common import to_device
+        from bench.timer import synchronize
+        from rag.embed import embed_query
+
+        kb = self._kb(which)
+        k = max(1, min(int(k), kb.n))
+        t0 = time.perf_counter()
+        qd = to_device(embed_query(question))
+        synchronize()
+        embed_ms = (time.perf_counter() - t0) * 1e3
+        D, I = kb.engine.search(qd, k)
+        search_ms = float(np.median(_wall_ms(lambda: kb.engine.search(qd, k), KB_TIMING)))
+        ids, ds = _ids(I)[0], _ids(D)[0]
+        passages = [{**kb.passages[int(i)], "distance": float(d)} for i, d in zip(ids, ds) if i >= 0]
+        r = {"passages": passages, "embed_ms": embed_ms, "search_ms": search_ms, "n_passages": kb.n,
+             "engine": "warprag-fused", "kb": kb.summary()}
+        if generate and self.rag.generator is not None:
+            r["answer"], r["generate_ms"] = self.rag.generator.answer(question, passages)
+        else:
+            r["answer"], r["generate_ms"] = "(answer generation is off)", 0.0
+        r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
+        return r
+
 class Replay:
     """Offline mode: the same calls, answered from results/demo/ (written by app/snapshot.py)."""
     live = False
@@ -499,3 +579,13 @@ class Replay:
             raise KeyError("Offline mode: pick one of the recorded questions.")
         lam = c.get("lam95") if lam is None else lam
         return min(c["runs"], key=lambda r: abs(np.log(r["lam"] / lam)))
+
+    # your documents: needs the GPU (indexing and exact search run live)
+    def library_info(self) -> dict | None:
+        return None
+
+    def kb_upload(self, path: str):
+        raise KeyError("Uploading documents needs the live GPU dashboard.")
+
+    def kb_ask(self, which: str, question: str, k: int = 5, generate: bool = True) -> dict:
+        raise KeyError("Your documents need the live GPU dashboard.")

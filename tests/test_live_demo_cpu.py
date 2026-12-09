@@ -1,4 +1,5 @@
-"""Live demo: the parts that need no GPU (GPU lock, adaptive search explorer, Ask-tab inspection).
+"""Live demo: the parts that need no GPU (GPU lock, adaptive search explorer, Ask-tab inspection,
+your-documents knowledge base).
 
 Runs with pytest on Kaggle, or as a plain script anywhere:  python3 tests/test_live_demo_cpu.py
 LiveLab is built without its constructor (no corpus, no GPU) and given fake engines.
@@ -362,6 +363,193 @@ def test_ask_survives_a_failed_inspection():
     assert "error" in r["inspect"] and r["engine"] == "warprag-ivf-adaptive"
     from app.live import CHAT_ENGINES, IVF_ENGINES
     assert "warprag-ivf-adaptive" in CHAT_ENGINES and set(IVF_ENGINES) <= set(CHAT_ENGINES)
+
+
+# ------------------------------------------------------------------ phase 2b: your documents (knowledge base 2)
+import contextlib  # noqa: E402
+import os  # noqa: E402
+import tempfile  # noqa: E402
+
+from rag import library as L  # noqa: E402
+
+
+def _embed(texts):
+    """Deterministic stand-in for MiniLM: a normalised bag of hashed words (16-d)."""
+    out = np.zeros((len(texts), 16), np.float32)
+    for i, t in enumerate(texts):
+        for w in t.lower().split():
+            out[i, sum(map(ord, w)) % 16] += 1
+    return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-6)
+
+
+@contextlib.contextmanager
+def _data_dir():
+    old = os.environ.get("WARPRAG_DATA")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["WARPRAG_DATA"] = tmp
+        try:
+            yield Path(tmp)
+        finally:
+            if old is None:
+                os.environ.pop("WARPRAG_DATA", None)
+            else:
+                os.environ["WARPRAG_DATA"] = old
+
+
+def test_passages_remember_their_pages():
+    pages = [(1, "a " * 100), (2, "b " * 100), (3, "c " * 20)]
+    ch = L.chunk_pages(pages, "Physics", words=150, min_words=30)
+    assert [c["title"] for c in ch] == ["Physics, pp. 1–2", "Physics, pp. 2–3"]
+    assert [len(c["text"].split()) for c in ch] == [150, 70] and [c["id"] for c in ch] == [0, 1]
+    tail = L.chunk_pages([(1, "x " * 160), (2, "y " * 10)], "Book")      # 10-word tail merged into p. 1–2
+    assert len(tail) == 1 and tail[0]["title"] == "Book, pp. 1–2" and len(tail[0]["text"].split()) == 170
+    assert L.chunk_pages([(1, "one page only " * 5)], "Notes")[0]["title"] == "Notes"   # unpaged text file
+    assert L.chunk_pages([(4, "w " * 40)], "B", start_id=7)[0]["id"] == 7
+
+
+def test_text_extraction_and_refusals():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "my_notes.txt").write_text("Page one text-\nwrapped here.\fPage two.")
+        title, pages = L.extract_pages(t / "my_notes.txt")
+        assert title == "my notes" and pages == [(1, "Page one textwrapped here."), (2, "Page two.")]
+        (t / "empty.md").write_text("   \n ")
+        (t / "slides.pptx").write_text("x")
+        for bad in ("empty.md", "slides.pptx"):
+            try:
+                L.extract_pages(t / bad)
+                raise AssertionError(f"{bad} should be refused")
+            except L.ExtractionError:
+                pass
+
+
+def test_scanned_pdf_is_refused():
+    old = L._pdf_pages
+    L._pdf_pages = lambda path, max_pages: ("Scan", ["", "12", "", ""])   # 1 word in 4 pages: no text layer
+    try:
+        L.extract_pages("book.pdf")
+        raise AssertionError("expected ExtractionError")
+    except L.ExtractionError as e:
+        assert "scanned" in str(e)
+    finally:
+        L._pdf_pages = old
+
+
+def test_build_save_load_and_upload_limits():
+    with _data_dir() as d:
+        f = d / "book.txt"
+        f.write_text(("Seasons are caused by axial tilt. " * 40 + "\f") * 3)
+        kb = L.build_kb("library", [f], embed=_embed)
+        assert kb.n == kb.emb.shape[0] and kb.docs[0]["pages"] == 3 and kb.summary()["passages"] == kb.n
+        L.save_kb(kb)
+        back = L.load_kb("library")
+        assert back.n == kb.n and np.allclose(back.emb, kb.emb) and back.passages[0]["title"].startswith("book, p")
+        assert L.load_kb("missing") is None
+        for limits, word in (({**L.UPLOAD_LIMITS, "chunks": 1}, "passages"), ({**L.UPLOAD_LIMITS, "bytes": 10}, "MB")):
+            try:
+                L.build_kb("upload", [f], embed=_embed, limits=limits)
+                raise AssertionError("limit not enforced")
+            except L.ExtractionError as e:
+                assert word in str(e)
+        try:
+            L.kb_dir("../escape")
+            raise AssertionError("unsafe name accepted")
+        except ValueError:
+            pass
+
+
+class _NumpyExact:
+    """CPU stand-in for the fused kernel: exact squared-L2 search."""
+
+    def build(self, xb):
+        self.xb = np.asarray(xb)
+
+    def search(self, q, k):
+        d = ((self.xb[None, :, :] - np.asarray(q)[:, None, :]) ** 2).sum(-1)
+        i = np.argsort(d, axis=1)[:, :k]
+        return np.take_along_axis(d, i, axis=1), i
+
+
+@contextlib.contextmanager
+def _cpu_kb_lab():
+    import baselines.common as bc
+    import rag.embed as re_
+    lab = _lab(_Overlap())
+    lab._uploads = __import__("collections").OrderedDict()
+    lab.library = None
+
+    def attach(kb):
+        kb.engine = _NumpyExact()
+        kb.engine.build(kb.emb)
+        return kb
+    lab._attach = attach
+    old = (bc.to_device, re_.embed_query, L.build_kb)
+    bc.to_device, re_.embed_query = (lambda x: x), (lambda q: _embed([q]))
+    real_build = L.build_kb
+    L.build_kb = lambda name, files, embed=None, limits=None: real_build(name, files, embed=_embed, limits=limits)
+    try:
+        yield lab
+    finally:
+        bc.to_device, re_.embed_query, L.build_kb = old
+
+
+def test_upload_ask_and_eviction():
+    from app.live import MAX_UPLOADS
+    with _data_dir() as d, _cpu_kb_lab() as lab:
+        f = d / "solar.txt"
+        f.write_text("The Sun is a star at the centre of the solar system. " * 30 + "\f" +
+                     "Jupiter is the largest planet and has many moons. " * 30)
+        uid, info = lab.kb_upload(str(f))
+        assert info["docs"] == 1 and info["doc_list"][0]["title"] == "solar"
+        r = lab.kb_ask(uid, "largest planet moons", k=3, generate=False)
+        assert r["passages"][0]["title"] == "solar, p. 2" and r["engine"] == "warprag-fused"
+        assert r["n_passages"] == info["passages"] and r["search_ms"] >= 0
+        assert len(lab.kb_ask(uid, "sun", k=50, generate=False)["passages"]) == info["passages"]  # k capped at n
+        ids = [lab.kb_upload(str(f))[0] for _ in range(MAX_UPLOADS)]   # the first upload falls out
+        try:
+            lab.kb_ask(uid, "sun", generate=False)
+            raise AssertionError("evicted upload still answered")
+        except KeyError as e:
+            assert "upload it again" in str(e)
+        assert lab.kb_ask(ids[-1], "sun", generate=False)["passages"]
+        try:
+            lab.kb_ask("library", "sun", generate=False)
+            raise AssertionError("no library loaded")
+        except KeyError as e:
+            assert "rag.library build" in str(e)
+
+
+def test_kb_answer_cites_book_and_page():
+    from app.dashboard import kb_answer, kb_cards
+    r = {"n_passages": 4210, "search_ms": 0.05, "answer": "Tilt [1].", "generate_ms": 800.0,
+         "passages": [{"id": 3, "title": "Astronomy, p. 734", "text": "Axial tilt...", "distance": 0.4}]}
+    head, ans, pas = kb_answer("Why seasons?", r)
+    assert "<b>4,210</b> passages" in head and "exact" in head
+    assert '<li class="used">[1] Astronomy, p. 734</li>' in ans and "Astronomy, p. 734" in pas
+    cards = kb_cards({"docs": 2, "pages": 2010, "words": 750000, "passages": 5000, "extract_s": 40.0,
+                      "embed_s": 4.0, "doc_list": [{"title": "Astronomy"}, {"title": "Physics"}]}, "books")
+    assert "2,010" in cards and "5,000" in cards and "Astronomy, Physics" in cards
+
+
+def test_app_builds_the_live_documents_tab():
+    """The live branch of the tab (library loaded + upload widgets) builds."""
+    import gradio as gr
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_dashboard_cpu import HAVE_SIFT, results_root
+    if not HAVE_SIFT:
+        return
+    from app.dashboard import build_app
+    from app.live import Replay
+    from app.results import Saved
+    os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+    for lib in (None, {"name": "library", "docs": 1, "pages": 10, "words": 3000, "passages": 20, "extract_s": 1.0,
+                       "embed_s": 0.2, "doc_list": [{"title": "Astronomy"}]}):
+        with results_root(True):
+            s = Saved("sift1m")
+            lab = Replay(s)
+            lab.live = True                      # take the live code paths without a GPU
+            lab.library_info = lambda lib=lib: lib
+            assert isinstance(build_app(lab, s), gr.Blocks)
 
 
 # ------------------------------------------------------------------ plain-script runner

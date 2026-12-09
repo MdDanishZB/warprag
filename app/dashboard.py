@@ -4,7 +4,8 @@
     python -m app.dashboard --share --no-llm   # live, retrieval only (saves GPU memory)
     python -m app.dashboard --offline          # no GPU: saved results + results/demo snapshot
 
-Nine tabs in presentation order: Overview, Ask WarpRAG, Try adaptive search (live explorer), Benchmark race, Inside the GPU,
+Ten tabs in presentation order: Overview, Ask WarpRAG, Try adaptive search (live explorer), Your documents,
+Benchmark race, Inside the GPU,
 Speed vs accuracy, Adaptive IVF (Contribution C), Scale, Under the hood. Every chart can be drawn from saved files, so the
 offline mode is a complete backup for presentation day.
 """
@@ -27,6 +28,7 @@ from app.results import (ADAPTIVE_DATASETS, Saved, adaptive_headline, expected_i
                          load_adaptive, matched_recall)
 
 NPROBE_CHOICES = ["1", "2", "4", "8", "16", "32", "64"]
+QUESTION_MAX = 300  # characters kept from a typed question
 
 
 def _pct(x: float) -> str:
@@ -83,6 +85,7 @@ def pipeline_strip(p: dict | None) -> str:
 GUIDE = """<ol class="wr-guide">
 <li><b>Ask WarpRAG</b>: a real question answered from Wikipedia; watch how small the search slice is.</li>
 <li><b>Try adaptive search</b>: your question, live: which groups the model scans and why, vs normal IVF and exact search.</li>
+<li><b>Your documents</b>: ask your own books (indexed before the talk) or a file you upload now; answers cite the page.</li>
 <li><b>Benchmark race</b>: CPU vs PyTorch vs FAISS vs our CUDA kernels on the same data, live.</li>
 <li><b>Inside the GPU</b>: which SM ran which block, and when: why load balancing matters.</li>
 <li><b>Speed vs accuracy</b>: turn one knob (nprobe) and see recall, time and the answer change.</li>
@@ -235,6 +238,31 @@ def _with_group(passages: list[dict]) -> list[dict]:
     return out
 
 
+
+# ---------------------------------------------------------------- tab: your documents (knowledge base 2)
+def kb_cards(info: dict, what: str) -> str:
+    t = info.get("extract_s", 0) + info.get("embed_s", 0)
+    return T.cards([
+        T.stat_card(f"{info['docs']}", f"{what}", ", ".join(d["title"] for d in info.get("doc_list", []))[:120],
+                    T.ACCENT),
+        T.stat_card(f"{info['pages']:,}", "pages", f"{info['words']:,} words", C.color("warprag-ivf-chunked")),
+        T.stat_card(f"{info['passages']:,}", "passages of ~150 words, each with its page",
+                    "searched by WarpRAG fused exact search", C.color("warprag-fused")),
+        T.stat_card(f"{t:.1f}", "to read and embed the text", f"extract {info.get('extract_s', 0):.1f} s · "
+                    f"embed (MiniLM, GPU) {info.get('embed_s', 0):.1f} s", T.GOOD, "s"),
+    ])
+
+
+def kb_answer(question: str, r: dict) -> tuple[str, str, str]:
+    """(header, answer card, passages) for a knowledge-base answer."""
+    head = (f'<div class="wr-big">Searched <b>{r["n_passages"]:,}</b> passages in <b>{T.fmt_ms(r["search_ms"])}</b> '
+            f'with WarpRAG fused exact search</div>'
+            '<div class="wr-caption">Exact search: every passage is compared, so nothing is missed. At this size '
+            'it is faster than IVF\'s fixed costs; IVF pays off at scale (Scale tab).</div>')
+    ans = T.answer_html(question, r["answer"], r["passages"] if r.get("generate_ms") else None)
+    return head, ans, T.passages_html(r["passages"])
+
+
 # ---------------------------------------------------------------- app
 def build_app(lab, saved: Saved):
     import gradio as gr
@@ -382,6 +410,76 @@ def build_app(lab, saved: Saved):
                                "question. Compare <b>vectors scanned</b>, not just groups (groups differ in size). "
                                "At batch 1 the model's ~1 ms makes adaptive IVF slower; its speed-up comes in "
                                "batches (Adaptive IVF tab)."))
+
+        # ============================================================ 1c your documents (knowledge base 2)
+        with gr.Tab("Your documents"):
+            gr.HTML(T.caption("WarpRAG on <b>your own documents</b>: books indexed before the talk (the library) or a "
+                              "file uploaded now. Answers cite the book and page. This knowledge base is separate "
+                              "from Wikipedia; adaptive IVF stays on Wikipedia, where its model was trained."))
+            if not live:
+                gr.HTML(T.note("Needs the live GPU dashboard (documents are embedded and searched on the GPU)."))
+            else:
+                kb_gen = gr.Checkbox(value=True, label="generate an answer")
+                gr.HTML('<h3 style="margin:10px 0 4px">Library</h3>')
+                lib = lab.library_info()
+                if lib is None:
+                    gr.HTML(T.note("No library loaded. Index your books once with <code>python -m rag.library build "
+                                   "--name library /kaggle/input/&lt;books&gt;/*.pdf</code> (notebook cell), then "
+                                   "restart the dashboard."))
+                else:
+                    gr.HTML(kb_cards(lib, "books in the library"))
+                    with gr.Row():
+                        lib_q = gr.Textbox(label="Ask the library", placeholder="e.g. What does chapter 3 say about …",
+                                           scale=5)
+                        lib_go = gr.Button("Ask", variant="primary", scale=1)
+                    lib_head, lib_ans, lib_pas = gr.HTML(), gr.HTML(), gr.HTML()
+
+                    def on_lib(q, g):
+                        if not (q or "").strip():
+                            return T.note("Type a question."), "", ""
+                        try:
+                            return kb_answer(q, lab.kb_ask("library", q[:QUESTION_MAX], 5, bool(g)))
+                        except Exception as e:  # noqa: BLE001
+                            return T.note(f"{type(e).__name__}: {T.esc(str(e))[:200]}"), "", ""
+
+                    lib_go.click(on_lib, [lib_q, kb_gen], [lib_head, lib_ans, lib_pas])
+                    lib_q.submit(on_lib, [lib_q, kb_gen], [lib_head, lib_ans, lib_pas])
+
+                gr.HTML('<h3 style="margin:16px 0 4px">Upload a document</h3>')
+                gr.HTML(T.note("PDF, TXT or MD, up to 25 MB and 600 pages; scanned PDFs without a text layer are "
+                               "refused. Your upload is visible only in this browser and kept for a short time."))
+                up_id = gr.State(None)
+                up_file = gr.File(label="Document", file_types=[".pdf", ".txt", ".md"], type="filepath")
+                up_status = gr.HTML()
+                with gr.Row():
+                    up_q = gr.Textbox(label="Ask your document", scale=5)
+                    up_go = gr.Button("Ask", variant="primary", scale=1)
+                up_head, up_ans, up_pas = gr.HTML(), gr.HTML(), gr.HTML()
+
+                def on_upload(path):
+                    if not path:
+                        return None, ""
+                    try:
+                        uid, info = lab.kb_upload(path)
+                    except Exception as e:  # noqa: BLE001 - extraction / limit errors are shown, not raised
+                        return None, T.note(f"Could not index this file: {T.esc(str(e))[:240]}")
+                    return uid, kb_cards(info, "document indexed just now")
+
+                def on_up_ask(uid, q, g):
+                    if not uid:
+                        return T.note("Upload a document first."), "", ""
+                    if not (q or "").strip():
+                        return T.note("Type a question."), "", ""
+                    try:
+                        return kb_answer(q, lab.kb_ask(uid, q[:QUESTION_MAX], 5, bool(g)))
+                    except Exception as e:  # noqa: BLE001
+                        return T.note(f"{type(e).__name__}: {T.esc(str(e))[:200]}"), "", ""
+
+                up_file.upload(on_upload, [up_file], [up_id, up_status])
+                up_go.click(on_up_ask, [up_id, up_q, kb_gen], [up_head, up_ans, up_pas])
+                up_q.submit(on_up_ask, [up_id, up_q, kb_gen], [up_head, up_ans, up_pas])
+            gr.HTML(T.takeaway("The same GPU search answers questions about your own books, with page citations. "
+                               "A few thousand passages need no index: exact search is already sub-millisecond."))
 
         # ============================================================ 2 race
         with gr.Tab("Benchmark race"):
@@ -768,7 +866,8 @@ def main() -> None:
     lab = make_lab(a.offline, not a.no_llm, saved)
     demo = build_app(lab, saved)
     demo.queue(default_concurrency_limit=1)  # one GPU: run requests one at a time
-    demo.launch(share=a.share, server_port=a.port, theme=T.theme(), css=T.CSS, js=T.FORCE_LIGHT_JS)
+    demo.launch(share=a.share, server_port=a.port, theme=T.theme(), css=T.CSS, js=T.FORCE_LIGHT_JS,
+                max_file_size="25mb")  # uploads in Your documents (rag.library.UPLOAD_LIMITS)
 
 
 if __name__ == "__main__":

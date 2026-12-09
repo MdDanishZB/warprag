@@ -121,3 +121,16 @@ def test_ask_inspection(lab, engine):
         assert all(p["where"].startswith("group #") for p in ins["passages"])  # never outside the searched groups
     if engine == "warprag-ivf-adaptive":
         assert ins["groups_scanned"] == int(lab.rag.engine(engine).last_m[0])
+
+
+@needs_corpus
+def test_uploaded_document_answers_from_its_own_page(lab, tmp_path):
+    """Your documents: a small uploaded text is indexed on the GPU and a question finds the right page."""
+    f = tmp_path / "planets.txt"
+    f.write_text("The Sun is the star at the centre of the solar system. " * 25 + "\f"
+                 + "Jupiter is the largest planet and has dozens of moons. " * 25)
+    uid, info = lab.kb_upload(str(f))
+    assert info["passages"] >= 2 and info["doc_list"][0]["title"] == "planets"
+    r = lab.kb_ask(uid, "Which is the largest planet?", 3, generate=False)
+    assert r["passages"][0]["title"] == "planets, p. 2"
+    assert r["search_ms"] < 5 and r["n_passages"] == info["passages"]
