@@ -87,7 +87,8 @@ DEFAULT_ENGINE = "warprag-fused"
 
 
 class RAGPipeline:
-    def __init__(self, use_llm: bool = True, llm_name: str | None = None):
+    def __init__(self, use_llm: bool = True, llm_name: str | None = None, llm: str = "auto",
+                 llm_backup: bool = False):
         self.passages = load_passages()
         self.emb = np.load(embeddings_path())
         if len(self.passages) != self.emb.shape[0]:
@@ -95,9 +96,9 @@ class RAGPipeline:
         self.engines: dict = {}
         self.engine_errors: dict = {}
         self.generator = None
-        if use_llm:
-            from rag.generate import DEFAULT_MODEL, Generator
-            self.generator = Generator(llm_name or DEFAULT_MODEL)
+        if use_llm:  # "auto": Gemini through the API when a key is set, else the local model
+            from rag.generate import make_generator
+            self.generator = make_generator(llm, llm_name, backup=llm_backup)
 
     def engine(self, name: str):
         if name not in self.engines:
@@ -152,8 +153,10 @@ def main() -> None:
     ap.add_argument("--k", type=int, default=5)
     ap.add_argument("--nprobe", type=int, default=None, help="lists to probe (IVF engines)")
     ap.add_argument("--no-llm", action="store_true")
+    ap.add_argument("--llm", default="auto", choices=("auto", "gemini", "qwen"),
+                    help="answer writer: Gemini API (needs GEMINI_API_KEY), local Qwen, or auto")
     a = ap.parse_args()
-    rag = RAGPipeline(use_llm=not a.no_llm)
+    rag = RAGPipeline(use_llm=not a.no_llm, llm=a.llm)
     rag.retrieve(a.question, a.engine, a.k, a.nprobe)  # warm-up (builds index, loads models)
     r = rag.ask(a.question, a.engine, a.k, a.nprobe)
     for i, p in enumerate(r["passages"], 1):

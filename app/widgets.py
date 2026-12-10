@@ -93,7 +93,7 @@ def ask_state(state: dict | None, event: dict) -> dict:
 PIPELINE_IDLE = {"stage": -1}  # the Ask tab before the first question: every stage waiting
 
 
-def pipeline_payload(s: dict, engine_label: str = "") -> dict:
+def pipeline_payload(s: dict, engine_label: str = "", llm: str = "") -> dict:
     """Pipeline widget data: which stages are done, their real times, and what the GPU stage found."""
     ins = s.get("inspect") or {}
     groups = [ins["groups_scanned"], ins["groups_total"]] if ins.get("groups_scanned") else None
@@ -102,7 +102,7 @@ def pipeline_payload(s: dict, engine_label: str = "") -> dict:
             "generate_ms": s.get("generate_ms"), "n_passages": s.get("n_passages") or 0,
             "engine": engine_label, "groups": groups, "found": found,
             "words": len((s.get("answer") or "").split()), "gen_off": bool(s.get("gen_off")),
-            "replayed": bool(s.get("replayed"))}
+            "replayed": bool(s.get("replayed")), "llm": llm}
 
 
 # ---------------------------------------------------------------- Try adaptive search: decision + map

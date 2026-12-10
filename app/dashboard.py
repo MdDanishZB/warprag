@@ -2,6 +2,7 @@
 
     python -m app.dashboard --share            # live on a GPU (Kaggle T4), public link
     python -m app.dashboard --share --no-llm   # live, retrieval only (saves GPU memory)
+    GEMINI_API_KEY=... python -m app.dashboard --share   # answers written by Gemini (API) instead of local Qwen
     python -m app.dashboard --offline          # no GPU: saved results + results/demo snapshot
 
 Seven tabs in presentation order: Ask WarpRAG, Try adaptive search (live explorer), Your documents,
@@ -47,7 +48,7 @@ def ask_inspection_line(ins: dict) -> str:
 
 
 
-def ask_frame(question: str, s: dict, label: str) -> tuple[str, str, str, str]:
+def ask_frame(question: str, s: dict, label: str, llm: str = "") -> tuple[str, str, str, str]:
     """(pipeline payload, header, answer card, passages) for the Ask tab's current streaming state."""
     st = s.get("stage", 0)
     head = answer = pas = ""
@@ -65,7 +66,7 @@ def ask_frame(question: str, s: dict, label: str) -> tuple[str, str, str, str]:
     elif st >= 4:
         answer = T.answer_html(question, s.get("answer") or "",
                                None if s.get("gen_off") else s.get("passages"), extra_cls="static")
-    return W.payload(W.pipeline_payload(s, label)), head, answer, pas
+    return W.payload(W.pipeline_payload(s, label, llm)), head, answer, pas
 
 
 # ---------------------------------------------------------------- tab 5: adaptive IVF (Contribution C)
@@ -358,7 +359,8 @@ def build_app(lab, saved: Saved):
         # ============================================================ 1 ask
         with gr.Tab("Ask WarpRAG"):
             gr.HTML(T.caption("Ask a question. The GPU searches every Wikipedia passage for the closest "
-                              "meaning, then a small language model writes an answer from the top passages."))
+                              "meaning, then a language model writes an answer from the top passages"
+                              + (f" (<b>{T.esc(lab.llm_label)}</b>)." if getattr(lab, "llm_label", "") else ".")))
             if not has_lab:
                 gr.HTML(T.note("Needs the RAG corpus and a GPU (live), or a saved snapshot "
                                "(<code>python -m app.snapshot</code>) for offline mode."))
@@ -390,12 +392,13 @@ def build_app(lab, saved: Saved):
                         return
                     label = C.pretty(eng)
                     s = W.ask_state(None, {"stage": "start"})
-                    last = [W.payload(W.pipeline_payload(s, label)), "", "", ""]
+                    llm = getattr(lab, "llm_label", "")
+                    last = [W.payload(W.pipeline_payload(s, label, llm)), "", "", ""]
                     yield tuple(last)
                     try:
                         for ev in lab.ask_stream(q[:QUESTION_MAX], eng, int(kk), bool(g)):
                             s = W.ask_state(s, ev)
-                            frame = ask_frame(q, s, label)
+                            frame = ask_frame(q, s, label, llm)
                             yield tuple(gr.update() if f == l else f for f, l in zip(frame, last))  # only changes
                             last = list(frame)
                     except KeyError as e:
@@ -854,14 +857,15 @@ def build_app(lab, saved: Saved):
     return demo
 
 
-def make_lab(offline: bool, use_llm: bool, saved: Saved):
+def make_lab(offline: bool, use_llm: bool, saved: Saved, llm: str = "auto", llm_model: str | None = None,
+             llm_backup: bool = False):
     from app.live import Replay
 
     if offline:
         return Replay(saved)
     try:
         from app.live import LiveLab
-        return LiveLab(use_llm=use_llm)
+        return LiveLab(use_llm=use_llm, llm=llm, llm_model=llm_model, llm_backup=llm_backup)
     except Exception as e:  # no GPU / no corpus: fall back to the snapshot
         print(f"Live mode unavailable ({type(e).__name__}: {e}); using the saved snapshot.")
         return Replay(saved)
@@ -872,13 +876,19 @@ def main() -> None:
     ap.add_argument("--share", action="store_true", help="create a public gradio.live link")
     ap.add_argument("--offline", action="store_true", help="no GPU: saved results + results/demo snapshot")
     ap.add_argument("--no-llm", action="store_true", help="live mode without answer generation")
+    ap.add_argument("--llm", default="auto", choices=("auto", "gemini", "qwen"),
+                    help="answer writer: Gemini API (needs GEMINI_API_KEY), local Qwen on the GPU, or auto "
+                         "(Gemini when a key is set)")
+    ap.add_argument("--llm-model", default=None, help="model name (default: gemini-flash-latest / Qwen2.5-0.5B)")
+    ap.add_argument("--llm-backup", action="store_true",
+                    help="with Gemini: also load the local model as a backup if the API fails (uses GPU memory)")
     ap.add_argument("--dataset", default="sift1m", help="which results/<dataset> to show")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-warmup", action="store_true", help="live mode: skip building and compiling everything first")
     a = ap.parse_args()
 
     saved = Saved(a.dataset)
-    lab = make_lab(a.offline, not a.no_llm, saved)
+    lab = make_lab(a.offline, not a.no_llm, saved, a.llm, a.llm_model, a.llm_backup)
     if getattr(lab, "live", False) and not a.no_warmup:
         from app.warmup import print_checks, warm_up
         print("Warming up (indexes, kernels, models) before the link opens ...", flush=True)

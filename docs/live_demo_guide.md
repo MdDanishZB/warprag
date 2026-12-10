@@ -44,7 +44,9 @@ python -m rag.queries
 2. **Router sweep** (~1 min). It prints the crossover, e.g. "adaptive IVF is faster from batch 64 on".
    Note that number down.
 3. **Snapshot** (~5 min). This is the offline backup.
-4. **Dashboard.** Use it for a full rehearsal (Part 3).
+4. *(optional)* **Gemini API key:** add `GEMINI_API_KEY` under *Add-ons → Secrets* once and run the key cell,
+   so Gemini writes the answers (never paste the key into a cell).
+5. **Dashboard.** Use it for a full rehearsal (Part 3).
 
 ### 4. Save the backup to the repo
 

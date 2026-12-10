@@ -58,7 +58,7 @@ warprag/
 Commands the notebook runs, from inside `warprag/`:
 
 ```bash
-pip install -q faiss-gpu-cu12 sentence-transformers "gradio>=6.0" plotly h5py pymupdf
+pip install -q faiss-gpu-cu12 sentence-transformers "gradio>=6.0" plotly h5py pymupdf google-genai
 ```
 
 Kaggle already ships CuPy (`cupy-cuda13x`). Don't also install `cupy-cuda12x`: having two CuPy packages installed side by side triggers a warning and can break imports.
@@ -308,6 +308,16 @@ computed from the CSVs, so a re-run updates the whole dashboard.
 | Inside the GPU | **playback of the real per-block SM clocks** of the naive and chunked scans (40 lanes, finish lines, idle tail, scrub bar); saved SIFT1M or live on the corpus |
 | Adaptive IVF | Contribution C: equal-recall cards and table, a λ knob over the recall/throughput curve, lists per question, time per stage, round-2 SM playback; Wikipedia corpus or SIFT1M |
 | Many users (router) | 1–4,096 simulated users (SQuAD test questions) as one GPU batch, **animated**: users reach the router gate, which flips to its engine, wait in the GPU for the measured batch time, and leave answered; both engines' times race; the router picks from a measured sweep (`python -m bench.router_sweep`) |
+
+**Answer writer.** The search is the project; a language model only writes the answer from the passages.
+- `--llm auto` (default): **Gemini through the Gemini API** when `GEMINI_API_KEY` is set (on Kaggle: *Add-ons →
+  Secrets*, then the notebook's key cell), otherwise **Qwen2.5-0.5B** locally on the GPU.
+- The main model is **Gemini Flash**, through Google's `gemini-flash-latest` alias, which Google keeps on the
+  newest Flash model (override with `--llm-model` or `WARPRAG_GEMINI_MODEL`). If the alias is unavailable to
+  your key, it switches once to the newest Flash model the API lists. It runs on Google's servers, so the T4 stays free for search; questions and
+  retrieved passages are sent to Google.
+- Answers are written outside the GPU lock, so a slow API call never blocks another user's search. If the API
+  fails, the page says so and still shows the passages; `--llm-backup` also loads the local model as a backup.
 
 **Animations.** `app/widgets.py` + `app/static/warprag.js`: Gradio 6 HTML components that replay the JSON
 each handler returns on a canvas (no CDN, works offline). Every animation replays real data from the GPU

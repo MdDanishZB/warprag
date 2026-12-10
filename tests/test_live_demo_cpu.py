@@ -1063,6 +1063,167 @@ def test_crowd_payload_scales_dots_and_keeps_both_engines():
     assert forced["engines"]["plain"]["label"] == "normal IVF" and forced["crossover"] == 64
 
 
+# ------------------------------------------------------------------ answer writer: Gemini API (fake client)
+class _Model:
+    def __init__(self, name, actions=("generateContent",)):
+        self.name, self.supported_actions = name, list(actions)
+
+
+class _FakeGemini:
+    """Shaped like google-genai's Client: client.models.list / generate_content / generate_content_stream."""
+
+    def __init__(self, text="Earth is tilted [1].", fail=None, fail_after=None, missing=()):
+        outer = self
+
+        class Models:
+            def list(self):
+                return [_Model("models/gemini-2.5-flash"), _Model("models/gemini-3.5-flash"),
+                        _Model("models/gemini-3.5-flash-lite"), _Model("models/gemini-3.5-pro"),
+                        _Model("models/gemini-9-flash-embedding", ("embedContent",)),
+                        _Model("models/gemini-3.6-flash-preview")]
+
+            def generate_content(self, model, contents, config):
+                outer.calls.append((model, contents, config))
+                if model in outer.missing:
+                    raise RuntimeError(f"404 NOT_FOUND: models/{model} is not found")
+                if outer.fail:
+                    raise outer.fail
+                return type("R", (), {"text": outer.text})()
+
+            def generate_content_stream(self, model, contents, config):
+                outer.calls.append((model, contents, config))
+                if model in outer.missing:
+                    raise RuntimeError(f"404 NOT_FOUND: models/{model} is not found")
+                for i, w in enumerate(outer.text.split(" ")):
+                    if outer.fail and (outer.fail_after is None or i >= outer.fail_after):
+                        raise outer.fail
+                    yield type("C", (), {"text": w + " "})()
+                yield type("C", (), {"text": None})()          # blocked / empty chunks are skipped
+
+        self.models, self.text, self.fail, self.fail_after, self.calls = Models(), text, fail, fail_after, []
+        self.missing = set(missing)
+
+
+class _Local:
+    kind, name = "local", "Qwen2.5-0.5B-Instruct (local GPU)"
+
+    def answer(self, q, p):
+        return "local answer", 900.0
+
+    def answer_stream(self, q, p):
+        yield "local "
+        yield "answer"
+
+
+def test_newest_stable_flash_model_is_picked():
+    from rag.generate import GEMINI_FALLBACK_MODEL, pick_gemini_model
+    assert pick_gemini_model(_FakeGemini().models.list()) == "gemini-3.5-flash"   # not lite / pro / preview / embedding
+    assert pick_gemini_model([]) == GEMINI_FALLBACK_MODEL
+    assert pick_gemini_model(["models/gemini-2.0-flash-001", "models/gemini-2.5-flash"]) == "gemini-2.5-flash"
+
+
+def test_gemini_answers_and_streams_with_the_rag_prompt():
+    from rag.generate import SYSTEM_PROMPT, GeminiGenerator
+    fake = _FakeGemini()
+    g = GeminiGenerator(client=fake)
+    assert g.model == "gemini-flash-latest" and g.kind == "api"          # Gemini Flash is the main writer
+    assert g.name == "Gemini Flash (gemini-flash-latest, API)"
+    text, ms = g.answer("Why seasons?", [{"title": "Season", "text": "Tilt."}])
+    model, contents, config = fake.calls[-1]
+    assert text == "Earth is tilted [1]." and ms >= 0 and model == "gemini-flash-latest"
+    assert "[1] Season: Tilt." in contents and contents.endswith("Question: Why seasons?")
+    sysmsg = config["system_instruction"] if isinstance(config, dict) else config.system_instruction
+    assert sysmsg == SYSTEM_PROMPT
+    assert "".join(g.answer_stream("q", [])).strip() == "Earth is tilted [1]."
+    assert GeminiGenerator(model="gemini-x", client=fake).model == "gemini-x"
+
+
+def test_flash_alias_missing_switches_once_to_a_listed_flash():
+    from rag.generate import GeminiGenerator
+    g = GeminiGenerator(client=_FakeGemini(missing={"gemini-flash-latest"}))
+    assert g.answer("q", [])[0] == "Earth is tilted [1]." and g.model == "gemini-3.5-flash"
+    s = GeminiGenerator(client=_FakeGemini(missing={"gemini-flash-latest"}))
+    assert "".join(s.answer_stream("q", [])).strip() == "Earth is tilted [1]." and s.model == "gemini-3.5-flash"
+    both = GeminiGenerator(client=_FakeGemini(missing={"gemini-flash-latest", "gemini-3.5-flash"}))
+    try:                                                    # only one switch: a second miss is a real error
+        both.answer("q", [])
+        raise AssertionError("expected the second miss to raise")
+    except RuntimeError as e:
+        assert "gemini-3.5-flash" in str(e)
+    other = GeminiGenerator(client=_FakeGemini(fail=RuntimeError("quota exceeded")))
+    try:                                                    # other errors are not treated as a missing model
+        other.answer("q", [])
+        raise AssertionError("expected quota error")
+    except RuntimeError:
+        assert other.model == "gemini-flash-latest"
+
+
+def test_api_failures_never_break_the_answer():
+    from rag.generate import FallbackGenerator, GeminiGenerator
+    down = GeminiGenerator(client=_FakeGemini(fail=RuntimeError("quota exceeded")))
+    alone = FallbackGenerator(down)
+    text, ms = alone.answer("q", [])
+    assert "answer service failed" in text and "quota exceeded" in text and ms == 0.0 and alone.last_error
+    assert "answer service failed" in "".join(alone.answer_stream("q", []))
+    backed = FallbackGenerator(down, _Local())
+    assert backed.answer("q", [])[0].startswith("local answer (written by the backup model")
+    assert "".join(backed.answer_stream("q", [])).startswith("local answer")
+    mid = FallbackGenerator(GeminiGenerator(client=_FakeGemini(fail=RuntimeError("reset"), fail_after=2)), _Local())
+    out = "".join(mid.answer_stream("q", []))
+    assert out.startswith("Earth is ") and out.endswith("(answer interrupted)")   # no mixing of two writers
+
+
+def test_writer_choice():
+    import rag.generate as G
+    old = (G.Generator, G.GeminiGenerator, os.environ.pop("GEMINI_API_KEY", None), os.environ.pop("GOOGLE_API_KEY", None))
+    G.Generator = lambda name=G.DEFAULT_MODEL: _Local()
+    G.GeminiGenerator = lambda model=None: type("Gem", (), {"kind": "api", "name": "gemini-3.5-flash (Gemini API)"})()
+    try:
+        assert isinstance(G.make_generator("auto"), _Local)                 # no key: local model
+        os.environ["GEMINI_API_KEY"] = "test"
+        gen = G.make_generator("auto")
+        assert isinstance(gen, G.FallbackGenerator) and gen.kind == "api" and gen.fallback is None
+        assert G.make_generator("gemini", backup=True).fallback is not None
+        assert isinstance(G.make_generator("qwen"), _Local)
+        def broken(model=None):
+            raise ValueError("no SDK")
+        G.GeminiGenerator = broken
+        assert isinstance(G.make_generator("gemini"), _Local)                # API unusable: local model
+        try:
+            G.make_generator("gpt")
+            raise AssertionError("unknown writer accepted")
+        except ValueError:
+            pass
+    finally:
+        G.Generator, G.GeminiGenerator = old[0], old[1]
+        os.environ.pop("GEMINI_API_KEY", None)
+        if old[2]:
+            os.environ["GEMINI_API_KEY"] = old[2]
+        if old[3]:
+            os.environ["GOOGLE_API_KEY"] = old[3]
+
+
+def test_answers_are_written_outside_the_gpu_lock():
+    lab = _lab(_Overlap())
+    held = []
+
+    class Slow:
+        name = "gemini-3.5-flash (Gemini API)"
+
+        def answer(self, q, p):
+            held.append(lab.gpu._is_owned())
+            return "ok [1]", 1200.0
+
+    lab.rag.generator = Slow()
+    lab._retrieve = lambda q, e, k: {"embed_ms": 9.0, "search_ms": 0.8, "passages": [], "inspect": {},
+                                     "n_passages": 10, "engine": e}
+    r = lab.ask("q", "warprag-fused", 5, generate=True)
+    assert r["answer"] == "ok [1]" and r["total_ms"] == 9.0 + 0.8 + 1200.0 and held == [False]
+    assert lab.llm_label == "gemini-3.5-flash (Gemini API)"
+    lab.rag.generator = None
+    assert lab.llm_label == "answer writing off"
+
+
 # ------------------------------------------------------------------ plain-script runner
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

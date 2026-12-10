@@ -184,8 +184,11 @@ Contribution C helps. The dashboard shows this split live (Section 13).
 - You can switch it off (`--no-llm`) and the system still shows the retrieved passages.
 - **MiniLM**, which makes the embeddings, is a small neural network too, but it is an *encoder*, not a
   chat model.
-- A cloud LLM (Claude API) was discussed as a later option for better answers; it is not part of the current
-  code.
+- **Or Gemini through the API.** With a Gemini API key (`GEMINI_API_KEY`, on Kaggle from *Secrets*), the
+  answers are written by **Gemini Flash** (Google's `gemini-flash-latest` model) instead. Answers are better, and the
+  T4 stays free for search. The questions and the retrieved passages are sent to Google. If the API fails, the
+  page says so and still shows the passages (`--llm-backup` also keeps the local model as a backup).
+- Either way, the answer is written **outside the GPU lock**: a slow answer never blocks another user's search.
 
 Everything the project is graded on (the kernels, IVF, the chunked scan, the adaptive model) is the
 **search**, which uses no LLM at all.

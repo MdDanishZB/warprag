@@ -80,11 +80,12 @@ def gpu_locked(fn):
 class LiveLab:
     live = True
 
-    def __init__(self, use_llm: bool = True):
+    def __init__(self, use_llm: bool = True, llm: str = "auto", llm_model: str | None = None,
+                 llm_backup: bool = False):
         from rag.pipeline import RAGPipeline
 
         self.gpu = threading.RLock()  # see gpu_locked; also taken by other GPU users of this lab
-        self.rag = RAGPipeline(use_llm=use_llm)
+        self.rag = RAGPipeline(use_llm=use_llm, llm_name=llm_model, llm=llm, llm_backup=llm_backup)
         self.n = len(self.rag.passages)
         self.dim = int(self.rag.emb.shape[1])
         self._engines = [e for e in CHAT_ENGINES if e in self.rag.available_engines()]
@@ -129,16 +130,23 @@ class LiveLab:
         return [{**self.rag.passages[int(i)], "distance": float(d)} for i, d in zip(ids, ds) if i >= 0]
 
     # ---------------------------------------------------------------- 1 · ask
-    @gpu_locked
-    def ask(self, question: str, engine: str, k: int = 5, generate: bool = True) -> dict:
-        r = self.rag.retrieve(question, engine, k)
-        r["inspect"] = self._inspect(question, engine, r["passages"], k)  # same lock: last_m is this search's
+    @property
+    def llm_label(self) -> str:
+        """Which model writes the answers (shown in the Ask tab and the system check)."""
+        g = self.rag.generator
+        return "answer writing off" if g is None else getattr(g, "name", "language model")
+
+    def _write(self, question: str, passages: list[dict], generate: bool) -> tuple[str, float]:
+        """The answer, written OUTSIDE the GPU lock: it touches no engine state, and an API call can take
+        seconds, which must not block other users' searches."""
         if generate and self.rag.generator is not None:
-            r["answer"], r["generate_ms"] = self.rag.generator.answer(question, r["passages"])
-        else:
-            r["answer"], r["generate_ms"] = "(answer generation is off)", 0.0
+            return self.rag.generator.answer(question, passages)
+        return "(answer generation is off)", 0.0
+
+    def ask(self, question: str, engine: str, k: int = 5, generate: bool = True) -> dict:
+        r = self._retrieve(question, engine, k)  # GPU lock held only for embedding + search + inspection
+        r["answer"], r["generate_ms"] = self._write(question, r["passages"], generate)
         r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
-        r["n_passages"], r["engine"] = self.n, engine
         return r
 
     @gpu_locked
@@ -529,9 +537,15 @@ class LiveLab:
         self._uploads.move_to_end(which)
         return kb
 
-    @gpu_locked
     def kb_ask(self, which: str, question: str, k: int = 5, generate: bool = True) -> dict:
         """Ask a knowledge base ('library' or an upload id): embed, exact GPU search, answer from the passages."""
+        r = self._kb_search(which, question, k)  # under the GPU lock
+        r["answer"], r["generate_ms"] = self._write(question, r["passages"], generate)
+        r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
+        return r
+
+    @gpu_locked
+    def _kb_search(self, which: str, question: str, k: int) -> dict:
         from baselines.common import to_device
         from bench.timer import synchronize
         from rag.embed import embed_query
@@ -546,14 +560,8 @@ class LiveLab:
         search_ms = float(np.median(_wall_ms(lambda: kb.engine.search(qd, k), KB_TIMING)))
         ids, ds = _ids(I)[0], _ids(D)[0]
         passages = [{**kb.passages[int(i)], "distance": float(d)} for i, d in zip(ids, ds) if i >= 0]
-        r = {"passages": passages, "embed_ms": embed_ms, "search_ms": search_ms, "n_passages": kb.n,
-             "engine": "warprag-fused", "kb": kb.summary()}
-        if generate and self.rag.generator is not None:
-            r["answer"], r["generate_ms"] = self.rag.generator.answer(question, passages)
-        else:
-            r["answer"], r["generate_ms"] = "(answer generation is off)", 0.0
-        r["total_ms"] = r["embed_ms"] + r["search_ms"] + r["generate_ms"]
-        return r
+        return {"passages": passages, "embed_ms": embed_ms, "search_ms": search_ms, "n_passages": kb.n,
+                "engine": "warprag-fused", "kb": kb.summary()}
 
     # ---------------------------------------------------------------- 7 · many users: measured router
     def router(self):

@@ -216,7 +216,7 @@
       { n: "Question", t: "", d: "you" },
       { n: "Embed", t: d.embed_ms, d: "MiniLM, 384 numbers" },
       { n: "GPU search", t: d.search_ms, d: (d.engine ? d.engine + " · " : "") + search, gpu: true },
-      { n: "Answer", t: d.generate_ms, d: !gen ? "generation off" : st >= 4 ? `${d.words} words` : st >= 2 ? `writing… ${d.words} words` : "language model" },
+      { n: "Answer", t: d.generate_ms, d: !gen ? "generation off" : st >= 4 ? `${d.words} words · ${d.llm || "language model"}` : st >= 2 ? `${d.llm || "writing"}… ${d.words} words` : d.llm || "language model" },
     ];
     const stateFor = (i, g) => {
       if (g < 0) return "wait"; // idle: nothing asked yet

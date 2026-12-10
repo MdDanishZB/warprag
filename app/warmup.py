@@ -81,7 +81,11 @@ def warm_up(lab, quick: bool = False) -> list[Check]:
         if lab.rag.generator is None:
             return WARN, "answer generation off (--no-llm)"
         r = lab.ask(q, "warprag-fused", 5, generate=True)
-        return OK, f"answered in {r['generate_ms'] / 1e3:.1f} s"
+        name = getattr(lab, "llm_label", "language model")
+        err = getattr(lab.rag.generator, "last_error", None)
+        if err:
+            return FAIL, f"{name}: {err}"
+        return OK, f"{name}: answered in {r['generate_ms'] / 1e3:.1f} s"
     checks.append(_run("Language model", llm))
 
     def explorer():
