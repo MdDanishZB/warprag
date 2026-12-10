@@ -580,17 +580,18 @@ def build_app(lab, saved: Saved):
                     b_thr = gr.Button("🏁 Throughput race (batches of 256 queries)", variant="primary")
                     b_lat = gr.Button("⏱ Latency race (one query at a time)")
                 status = gr.Markdown()
-                race_plot = gr.Plot(C.race_bars([], "qps"), show_label=False)
+                race_w = W.widget("race", height=340, value=W.race_payload([], "qps", None))
 
                 def run_race(kind):
                     metric = "qps" if kind == "throughput" else "lat_p50_ms"
                     rows, total = [], None
                     try:
                         for rows, msg, total in lab.race(kind):
-                            yield msg, C.race_bars(rows, metric, total)
+                            yield msg, W.payload(W.race_payload(rows, metric, total))
+                        yield msg, W.payload(W.race_payload(rows, metric, total, done=True))
                     except Exception as e:  # noqa: BLE001 - show what was measured before the failure
                         yield (f"The race stopped: {type(e).__name__}: {str(e)[:200]}. Restart the dashboard, or "
-                               "use --offline to replay the snapshot."), C.race_bars(rows, metric, total)
+                               "use --offline to replay the snapshot."), W.payload(W.race_payload(rows, metric, total))
 
                 def race_throughput():
                     yield from run_race("throughput")
@@ -598,8 +599,8 @@ def build_app(lab, saved: Saved):
                 def race_latency():
                     yield from run_race("latency")
 
-                b_thr.click(race_throughput, None, [status, race_plot])
-                b_lat.click(race_latency, None, [status, race_plot])
+                b_thr.click(race_throughput, None, [status, race_w])
+                b_lat.click(race_latency, None, [status, race_w])
             else:
                 gr.HTML(T.note("Live race needs a GPU or a saved snapshot; the full SIFT1M results are below."))
             gr.HTML('<h3 style="margin:16px 0 4px">Full benchmark on SIFT1M (1M vectors, saved run)</h3>')
@@ -629,8 +630,10 @@ def build_app(lab, saved: Saved):
                 idx = gr.Radio(["skewed index", "balanced index (k-means)"], value="skewed index", label="Index")
                 tl_btn = gr.Button("Show timeline", variant="primary")
             tl_cards = gr.HTML()
-            tl_plot = gr.Plot(show_label=False)
-            sizes_plot = gr.Plot(show_label=False)
+            tl_player = W.widget("smplayer", height=470)
+            with gr.Accordion("Details: the same timelines as a chart, and the list sizes", open=False):
+                tl_plot = gr.Plot(show_label=False)
+                sizes_plot = gr.Plot(show_label=False)
 
             def show_timeline(source, index):
                 clustering = "skewed" if index.startswith("skewed") else "kmeans"
@@ -638,9 +641,10 @@ def build_app(lab, saved: Saved):
                     try:
                         t = lab.timeline(clustering)
                     except Exception as e:  # noqa: BLE001
-                        return gpu_error(e), C.empty("no data"), C.empty("no data")
+                        return gpu_error(e), gr.update(), C.empty("no data"), C.empty("no data")
                     if t is None:
-                        return T.note("No live timeline in this snapshot."), C.empty("no data"), C.empty("no data")
+                        return (T.note("No live timeline in this snapshot."), gr.update(), C.empty("no data"),
+                                C.empty("no data"))
                     n, c, sizes = t["naive"], t["chunked"], t["sizes"]
                     where = f"Wikipedia corpus, {clustering} index"
                 else:
@@ -648,7 +652,7 @@ def build_app(lab, saved: Saved):
                     sizes = None if cs is None else cs[cs["clustering"] == clustering]["size"].to_numpy()
                     where = f"SIFT1M, {clustering} index, batch 64, nprobe 16"
                     if n is None or c is None:
-                        return T.note("Timeline CSVs missing."), C.empty("no data"), C.empty("no data")
+                        return T.note("Timeline CSVs missing."), gr.update(), C.empty("no data"), C.empty("no data")
                 from instrument.timeline import summary
 
                 sn, sc_ = summary(n), summary(c)
@@ -667,10 +671,11 @@ def build_app(lab, saved: Saved):
                     sz = C.cluster_sizes(pd.DataFrame({"clustering": clustering, "size": sizes}))
                 else:
                     sz = C.empty("no list sizes")
-                return cards_, fig, sz
+                return cards_, W.payload(W.timeline_payload(n, c, where)), fig, sz
 
-            tl_btn.click(show_timeline, [src, idx], [tl_cards, tl_plot, sizes_plot])
-            demo.load(show_timeline, [src, idx], [tl_cards, tl_plot, sizes_plot])
+            tl_out = [tl_cards, tl_player, tl_plot, sizes_plot]
+            tl_btn.click(staged(show_timeline, 4, 0, "Running both scans and reading the SM clocks …"), [src, idx], tl_out)
+            demo.load(show_timeline, [src, idx], tl_out)
             gr.HTML(T.takeaway("Chunking keeps all 40 SMs busy until the end and halves the idle tail on a "
                                "skewed index. It costs a little extra work, so it pays off when lists are "
                                "uneven and batches are small."))

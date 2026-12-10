@@ -448,4 +448,106 @@
       g.fillText(`★ your question · ◯ ${q.m} groups searched (normal IVF: ${q.nprobe})`, w - pad, 16);
     });
   };
+
+  // ---------------------------------------------------------------- renderer: smplayer (Inside the GPU)
+  // The real per-block SM timestamps of two IVF scans, played back like a video: 40 SM lanes fill with blocks
+  // as time runs, naive and chunked race to their finish lines, the idle tail is shaded at the end.
+  WR.renderers.smplayer = (box, d, root) => {
+    root._wrSm = d;
+    box.innerHTML = "";
+    WR.controls(box, () => WR.render("smplayer", root, root._wrSm));
+    const runs = d.runs || [];
+    const T = Math.max(...runs.map((r) => r.span), 1);
+    WR.badge(box, `slow-motion playback of ${WR.ms(T / 1000)} of GPU time`);
+    const laneH = 4, gap = 30, head = 22;
+    const panelH = d.sms * laneH;
+    const H = runs.length * (panelH + gap + head) + 40;
+    const { g, w } = WR.canvas(box, H);
+    const C = WR.colors;
+    const L = 8, R = w - 160, xs = (t) => L + (R - L) * (t / T);
+    const scrub = document.createElement("input");
+    scrub.type = "range"; scrub.min = 0; scrub.max = 1000; scrub.value = 0; scrub.className = "wr-scrub";
+    box.appendChild(scrub);
+    const draw = (now) => {
+      g.clearRect(0, 0, w, H);
+      let y0 = 6;
+      runs.forEach((r, k) => {
+        const b = r.b, top = y0 + head;
+        g.font = "600 13px Inter, system-ui, sans-serif"; g.textAlign = "left";
+        g.fillStyle = k ? C.teal : C.blue; g.fillText(r.name, L, y0 + 14);
+        g.fillStyle = "rgba(255,255,255,.04)"; g.fillRect(L, top, R - L, panelH);
+        let running = new Set();
+        for (let i = 0; i < b.length; i += 3) {
+          const sm = b[i], s0 = b[i + 1], e0 = b[i + 2];
+          if (s0 > now) continue;
+          const e = Math.min(e0, now), live = e0 > now;
+          if (live) running.add(sm);
+          g.fillStyle = live ? (k ? C.teal : C.blue) : k ? "rgba(94,234,212,.45)" : "rgba(96,165,250,.45)";
+          g.fillRect(xs(s0), top + sm * laneH, Math.max(xs(e) - xs(s0), 0.8), laneH - 1);
+        }
+        const finished = now >= r.span;
+        // finish line + idle tail once this run is done
+        if (finished) {
+          g.fillStyle = "rgba(251,191,36,.16)"; g.fillRect(xs(r.t90), top, xs(r.span) - xs(r.t90), panelH);
+          g.strokeStyle = C.amber; g.lineWidth = 2; g.beginPath(); g.moveTo(xs(r.span), top - 4); g.lineTo(xs(r.span), top + panelH + 4); g.stroke();
+        }
+        g.font = "700 22px Inter, system-ui, sans-serif"; g.textAlign = "left";
+        g.fillStyle = C.ink; g.fillText(finished ? `${WR.ms(r.span / 1000)}` : `${running.size}/${d.sms}`, R + 12, top + panelH / 2);
+        g.font = "12px Inter, system-ui, sans-serif"; g.fillStyle = C.muted;
+        g.fillText(finished ? `finished · ${Math.round(100 * r.busy)}% busy` : "SMs busy now", R + 12, top + panelH / 2 + 18);
+        if (finished) { g.fillStyle = C.amber; g.fillText(`idle tail ${Math.round(100 * r.tail)}%`, R + 12, top + panelH / 2 + 34); }
+        y0 = top + panelH + gap;
+      });
+      // time cursor
+      g.strokeStyle = "rgba(255,255,255,.55)"; g.lineWidth = 1; g.setLineDash([3, 3]);
+      g.beginPath(); g.moveTo(xs(now), 4); g.lineTo(xs(now), H - 30); g.stroke(); g.setLineDash([]);
+      g.font = "12px Inter, system-ui, sans-serif"; g.fillStyle = C.muted; g.textAlign = "left";
+      g.fillText(`t = ${WR.ms(now / 1000)}   ·   each row is one of the ${d.sms} SMs   ·   ${d.where || ""}`, L, H - 10);
+      if (now >= T && runs.length === 2) {
+        const dt = runs[0].span - runs[1].span;
+        g.font = "700 14px Inter, system-ui, sans-serif"; g.fillStyle = dt > 0 ? C.teal : C.amber; g.textAlign = "right";
+        g.fillText(dt > 0 ? `chunked finished ${WR.ms(dt / 1000)} earlier` : `chunked ${WR.ms(-dt / 1000)} slower here`, w - 8, H - 10);
+      }
+    };
+    scrub.addEventListener("input", () => {
+      if (box._wrCancel) box._wrCancel();
+      draw((scrub.value / 1000) * T);
+    });
+    WR.animate(box, 5200, (p) => { scrub.value = Math.round(p * 1000); draw(p * T); });
+  };
+
+  // ---------------------------------------------------------------- renderer: race (Benchmark race)
+  // Bars arrive as each engine finishes; the newest grows in and its number counts up; the winner is
+  // crowned at the end. Bar length is the speed-up over the slowest engine, on a log scale.
+  WR.renderers.race = (box, d, root) => {
+    const prev = root._wrRace && root._wrRace.metric === d.metric ? root._wrRace.rows.length : 0;
+    root._wrRace = d;
+    const rows = d.rows || [];
+    if (!rows.length) {
+      box.innerHTML = `<div class="wr-race-empty">Press a race button: every engine answers the same queries, live.</div>`;
+      return;
+    }
+    const sp = rows.map((r) => r.v);
+    const worst = d.higher ? Math.min(...sp) : Math.max(...sp);
+    const speed = rows.map((r) => (d.higher ? r.v / worst : worst / r.v));
+    const top = Math.max(...speed, 1.0001);
+    const width = (s) => 10 + 90 * (Math.log(s) / Math.log(top || 2));
+    const best = speed.indexOf(Math.max(...speed));
+    const unit = d.higher ? "q/s" : "ms";
+    box.innerHTML = `<div class="wr-race">${rows.map((r, i) => {
+      const crown = d.done && i === best ? " win" : "";
+      const isNew = i >= prev ? " new" : "";
+      const rec = r.recall == null ? "" : ` · recall ${r.recall.toFixed(3)}${r.recall >= 0.99 ? " ✓" : ""}`;
+      const sx = speed[i] < 1.05 ? "baseline" : `${speed[i] >= 10 ? WR.fmt(speed[i]) : speed[i].toFixed(1)}× faster`;
+      return `<div class="row${isNew}${crown}${r.ours ? " ours" : ""}">
+        <div class="nm">${d.done && i === best ? "🏆 " : ""}${r.name}</div>
+        <div class="tr"><div class="fill" style="--w:${width(speed[i]).toFixed(1)}%;--c:${r.color}"></div>
+          <div class="val"><b data-v="${r.v}">${d.higher ? WR.fmt(r.v) : r.v.toFixed(3)}</b> ${unit} · ${sx}${rec}</div></div></div>`;
+    }).join("")}</div><div class="wr-race-foot">${d.done ? "finished" : `${rows.length}/${d.total || "?"} engines finished`} · bar length = speed-up over the slowest (log scale)</div>`;
+    // count up the newest value
+    box.querySelectorAll(".row.new b[data-v]").forEach((b) => {
+      const v = parseFloat(b.dataset.v);
+      WR.tween(b, 0, v, (x) => (d.higher ? WR.fmt(x) : x.toFixed(3)), 900);
+    });
+  };
 })();

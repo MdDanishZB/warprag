@@ -185,6 +185,25 @@ button[role="tab"] {{ font-size: 15.5px !important; font-weight: 600 !important;
 .wr-ctrl button.on {{ border-color: #5eead4; color: #5eead4; }}
 .wr-ctrl span {{ margin-left: 8px; }}
 
+/* SM timeline player scrubber */
+.wr-scrub {{ width: 100%; accent-color: #5eead4; margin-top: 6px; }}
+
+/* benchmark race */
+.wr-race .row {{ display: grid; grid-template-columns: 210px 1fr; align-items: center; gap: 10px; margin: 7px 0; }}
+.wr-race .nm {{ font-size: 14px; color: #cfdaea; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.wr-race .ours .nm {{ color: #ffffff; font-weight: 700; }}
+.wr-race .tr {{ position: relative; height: 30px; }}
+.wr-race .fill {{ height: 100%; width: var(--w); border-radius: 6px; background: var(--c);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--c) 55%, transparent); }}
+.wr-race .new .fill {{ animation: wr-grow 1s cubic-bezier(.2,.7,.2,1) both; }}
+@keyframes wr-grow {{ from {{ width: 0; }} }}
+.wr-race .val {{ position: absolute; left: 8px; top: 50%; transform: translateY(-50%); font-size: 13px; color: #ffffff;
+  font-weight: 600; white-space: nowrap; text-shadow: 0 1px 3px rgba(0,0,0,.85), 0 0 8px rgba(0,0,0,.6); }}
+.wr-race .val b {{ font-size: 15px; color: #ffffff !important; font-weight: 800; }}
+.wr-race .win .fill {{ outline: 2px solid #fbbf24; outline-offset: 2px; }}
+.wr-race-foot, .wr-race-empty {{ font-size: 12.5px; color: #9fb3cf; margin-top: 8px; }}
+.wr-race-empty {{ font-size: 15px; padding: 24px 6px; }}
+
 /* "the GPU is working" placeholder while a handler runs */
 @keyframes wr-shimmer {{ from {{ background-position: -400px 0; }} to {{ background-position: 400px 0; }} }}
 .wr-working {{ display: flex; align-items: center; gap: 12px; padding: 16px 18px; border-radius: 12px;

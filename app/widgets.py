@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent / "static"
-KINDS = ("pulse", "pipeline", "decision", "map")  # grows phase by phase: smplayer, race, crowd
+KINDS = ("pulse", "pipeline", "decision", "map", "smplayer", "race")  # UI-5 adds crowd
 
 
 def head() -> str:
@@ -120,3 +120,41 @@ def map_payload(background: dict | None, query: dict | None) -> dict | None:
     if not background:
         return None
     return {"bg": background, "q": query}
+
+
+# ---------------------------------------------------------------- Inside the GPU: SM timeline playback
+def _blocks(df) -> list:
+    """[smid, start_us, end_us, ...] flattened, times to 0.1 µs (a few thousand blocks: tens of KB)."""
+    out = []
+    for sm, a, b in zip(df["smid"].to_numpy(), df["start_us"].to_numpy(), df["end_us"].to_numpy()):
+        out += [int(sm), round(float(a), 1), round(float(b), 1)]
+    return out
+
+
+def timeline_payload(naive, chunked, where: str = "", sms: int = 40) -> dict:
+    """Both scans' real per-block SM timestamps (instrument/timeline.to_frame) plus their summaries."""
+    from instrument.timeline import summary
+
+    def one(df, name):
+        s = summary(df, sms)
+        return {"name": name, "b": _blocks(df), "span": s["span_us"], "busy": s["sm_busy_frac"],
+                "tail": s["tail_frac"], "t90": s["span_us"] - s["tail_us"], "blocks": s["blocks"]}
+    return {"sms": sms, "where": where, "runs": [one(naive, "naive: one block per list"),
+                                                 one(chunked, "chunked: equal pieces (ours)")]}
+
+
+# ---------------------------------------------------------------- Benchmark race: animated bars
+def race_payload(rows: list[dict], metric: str, total: int | None, done: bool = False) -> dict:
+    """Race rows so far. metric 'qps' (higher wins) or 'lat_p50_ms' (lower wins)."""
+    from app import charts as C
+
+    out = []
+    for r in rows:
+        v = r.get(metric)
+        if v is None:
+            continue
+        rec = r.get("recall10")
+        out.append({"name": C.pretty(r["method"]), "method": r["method"], "v": float(v),
+                    "recall": None if rec is None or rec != rec else float(rec), "ours": C.is_ours(r["method"]),
+                    "color": C.color(r["method"])})
+    return {"metric": metric, "higher": metric == "qps", "rows": out, "total": total, "done": bool(done)}

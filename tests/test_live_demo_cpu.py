@@ -1009,6 +1009,37 @@ def test_offline_map_background():
                 os.environ["WARPRAG_RESULTS"] = old
 
 
+# ------------------------------------------------------------------ UI-4: SM playback and the race
+def test_timeline_payload_from_real_sm_clocks():
+    import json
+    import pandas as pd
+    from app import widgets as W
+    sift = ROOT / "results" / "sift1m"
+    if not (sift / "timeline_skewed_naive.csv").is_file():
+        return
+    n = pd.read_csv(sift / "timeline_skewed_naive.csv")
+    c = pd.read_csv(sift / "timeline_skewed_chunked.csv")
+    p = W.timeline_payload(n, c, "SIFT1M")
+    a, b = p["runs"]
+    assert p["sms"] == 40 and len(a["b"]) == 3 * len(n) and len(b["b"]) == 3 * len(c)
+    assert a["span"] == n["end_us"].max() and 0 < a["busy"] <= 1 and a["t90"] <= a["span"]
+    assert b["busy"] > a["busy"]                        # chunking keeps more SMs busy on the skewed index
+    assert all(0 <= sm < 40 for sm in a["b"][0::3])
+    assert len(json.dumps(p)) < 200_000                 # small enough to send on every click
+
+
+def test_race_payload():
+    from app import widgets as W
+    rows = [{"method": "numpy-flat-cpu", "qps": 120.0, "recall10": 1.0},
+            {"method": "warprag-fused", "qps": 9000.0, "recall10": 1.0},
+            {"method": "warprag-ivf", "qps": 40000.0, "recall10": float("nan")},
+            {"method": "faiss-flat-gpu", "lat_p50_ms": 0.3}]          # other metric: skipped
+    p = W.race_payload(rows, "qps", 7)
+    assert [r["method"] for r in p["rows"]] == ["numpy-flat-cpu", "warprag-fused", "warprag-ivf"]
+    assert p["higher"] and not p["done"] and p["rows"][2]["recall"] is None and p["rows"][1]["ours"]
+    assert W.race_payload(rows, "lat_p50_ms", 7, done=True)["rows"][0]["v"] == 0.3
+
+
 # ------------------------------------------------------------------ plain-script runner
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
