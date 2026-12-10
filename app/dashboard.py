@@ -795,16 +795,18 @@ def build_app(lab, saved: Saved):
                                       "Your question (live mode only)", interactive=live, scale=5)
                     cr_go = gr.Button("Serve the crowd", variant="primary", scale=1)
                 cr_cards = gr.HTML(T.note("Pick how many users ask at once and press <b>Serve the crowd</b>."))
-                cr_pulse = W.widget("pulse", height=150)
+                cr_crowd = W.widget("crowd", height=450)
+                cr_last = gr.State(None)  # the router's previous choice, to announce a switch
                 cr_line = gr.HTML()
                 cr_plot = gr.Plot(C.router_chart(rt), show_label=False)
                 cr_own = gr.HTML()
 
-                def on_crowd(n, mode, q):
+                def on_crowd(n, mode, q, last):
                     try:
                         x = lab.crowd(int(n), mode, (q or "")[:QUESTION_MAX] if live else None)
                     except Exception as e:  # noqa: BLE001 - keep the demo alive; say what failed
-                        return T.note(f"{type(e).__name__}: {T.esc(str(e))[:240]}"), gr.update(), "", gr.update(), ""
+                        return (T.note(f"{type(e).__name__}: {T.esc(str(e))[:240]}"), gr.update(), "", gr.update(), "",
+                                last)
                     own = ""
                     if x.get("passages"):
                         from app.router import LABEL
@@ -812,21 +814,21 @@ def build_app(lab, saved: Saved):
                                f'{LABEL[x["used"]]}</h4>' + T.passages_html(x["passages"], exact_ids=set(x["exact_ids"])))
                     from app.router import LABEL
                     u = x["results"][x["used"]]
-                    gr.Info(f"{LABEL[x['used']]} served {x['n']:,} users in {u['batch_ms']:.1f} ms"
-                            + (" (router's choice)." if x["mode"] == "auto" else " (forced)."))
-                    pulse = W.payload(W.pulse_payload(
-                        f"questions per second with {LABEL[x['used']]} · {x['n']:,} users in one batch",
-                        u["qps"], "q/s", [x["results"][e]["qps"] for e in ("plain", "adaptive")],
-                        names=[f"{LABEL[e]}: {x['results'][e]['qps']:,.0f} q/s" for e in ("plain", "adaptive")],
-                        highlight=("plain", "adaptive").index(x["used"])))
-                    return (crowd_cards(x), pulse, crowd_line(x),
-                            C.router_chart(lab.router(), x["n"], x["used"], x["results"], bool(x.get("replayed"))), own)
+                    if last and last != x["router"]:
+                        gr.Info(f"🔀 Router switched to {LABEL[x['router']]} at {x['n']:,} users.")
+                    else:
+                        gr.Info(f"{LABEL[x['used']]} served {x['n']:,} users in {u['batch_ms']:.1f} ms"
+                                + (" (router's choice)." if x["mode"] == "auto" else " (forced)."))
+                    return (crowd_cards(x), W.payload(W.crowd_payload(x)), crowd_line(x),
+                            C.router_chart(lab.router(), x["n"], x["used"], x["results"], bool(x.get("replayed"))), own,
+                            x["router"])
 
-                cr_out = [cr_cards, cr_pulse, cr_line, cr_plot, cr_own]
-                cr_run = staged(on_crowd, 5, 0, lambda n, mode, q: f"Serving {int(n):,} users in one GPU batch …")
-                cr_go.click(cr_run, [cr_n, cr_mode, cr_q], cr_out)
-                cr_n.change(cr_run, [cr_n, cr_mode, cr_q], cr_out)
-                cr_mode.change(cr_run, [cr_n, cr_mode, cr_q], cr_out)
+                cr_out = [cr_cards, cr_crowd, cr_line, cr_plot, cr_own, cr_last]
+                cr_in = [cr_n, cr_mode, cr_q, cr_last]
+                cr_run = staged(on_crowd, 6, 0, lambda n, mode, q, last: f"Serving {int(n):,} users in one GPU batch …")
+                cr_go.click(cr_run, cr_in, cr_out)
+                cr_n.change(cr_run, cr_in, cr_out)
+                cr_mode.change(cr_run, cr_in, cr_out)
                 if live:
                     with gr.Row():
                         cr_re = gr.Button("Re-measure the crossover on this GPU (~30 s)", scale=1)

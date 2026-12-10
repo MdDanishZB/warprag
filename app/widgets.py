@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent / "static"
-KINDS = ("pulse", "pipeline", "decision", "map", "smplayer", "race")  # UI-5 adds crowd
+KINDS = ("pulse", "pipeline", "decision", "map", "smplayer", "race", "crowd")
 
 
 def head() -> str:
@@ -158,3 +158,21 @@ def race_payload(rows: list[dict], metric: str, total: int | None, done: bool = 
                     "recall": None if rec is None or rec != rec else float(rec), "ours": C.is_ours(r["method"]),
                     "color": C.color(r["method"])})
     return {"metric": metric, "higher": metric == "qps", "rows": out, "total": total, "done": bool(done)}
+
+
+# ---------------------------------------------------------------- Many users: the crowd and the router
+CROWD_DOTS = 360  # most dots drawn; above this, one dot stands for several users
+
+
+def crowd_payload(x: dict) -> dict:
+    """One crowd run (LiveLab.crowd / Replay.crowd): who was served, which engine the router picked, and both
+    engines' measured batch times on the same batch."""
+    from app.router import LABEL
+
+    res = x["results"]
+    per = max(1, -(-int(x["n"]) // CROWD_DOTS))  # ceil: users per dot
+    eng = {e: {"label": LABEL[e], "ms": float(v["batch_ms"]), "qps": float(v["qps"]),
+               "recall": None if v.get("recall10") is None else float(v["recall10"])} for e, v in res.items()}
+    return {"n": int(x["n"]), "dots": -(-int(x["n"]) // per), "per_dot": per, "used": x["used"],
+            "router": x["router"], "forced": x["mode"] != "auto", "engines": eng,
+            "crossover": x.get("crossover"), "replayed": bool(x.get("replayed"))}

@@ -550,4 +550,106 @@
       WR.tween(b, 0, v, (x) => (d.higher ? WR.fmt(x) : x.toFixed(3)), 900);
     });
   };
+
+  // ---------------------------------------------------------------- renderer: crowd (Many users)
+  // Users stream in as dots, reach the router gate (which flips to the engine it picks), wait in the GPU as one
+  // batch for the measured batch time (slow motion), and leave answered. Underneath, both engines' measured
+  // times for the same batch race as bars.
+  WR.renderers.crowd = (box, d, root) => {
+    root._wrCrowd = d;
+    box.innerHTML = "";
+    WR.controls(box, () => WR.render("crowd", root, root._wrCrowd));
+    const E = d.engines, used = d.used, other = used === "plain" ? "adaptive" : "plain";
+    const slowest = Math.max(E.plain.ms, E.adaptive.ms);
+    WR.badge(box, `slow-motion replay · real batch time ${WR.ms(E[used].ms)}${d.replayed ? " (saved)" : ""}`);
+    const H = 400;
+    const { g, w } = WR.canvas(box, H);
+    const C = WR.colors;
+    const laneY = { plain: 70, adaptive: 170 }, midY = 120;
+    const gateX = w * 0.3, gpuX0 = w * 0.55, gpuX1 = w * 0.72, exitX = w - 30;
+    const col = { plain: C.blue, adaptive: C.teal };
+    // deterministic jitter per dot
+    const n = d.dots, rnd = (i, k) => ((Math.sin(i * 12.9898 + k * 78.233) * 43758.5453) % 1 + 1) % 1;
+    const tGate = 0.22, tGpu0 = 0.42, tGpu1 = 0.78;          // phases of the 5 s replay
+    const label = (txt, x, y, c, align = "left", size = 12, weight = "") => {
+      g.font = `${weight} ${size}px Inter, system-ui, sans-serif`; g.fillStyle = c; g.textAlign = align; g.fillText(txt, x, y);
+    };
+    WR.animate(box, 5200, (t) => {
+      g.clearRect(0, 0, w, H);
+      // lanes
+      ["plain", "adaptive"].forEach((e) => {
+        const on = e === used;
+        g.strokeStyle = on && t > tGate ? col[e] : "rgba(255,255,255,.12)"; g.lineWidth = on && t > tGate ? 3 : 2;
+        g.beginPath(); g.moveTo(gateX, midY); g.bezierCurveTo(gateX + 60, midY, gateX + 60, laneY[e], gateX + 120, laneY[e]);
+        g.lineTo(exitX, laneY[e]); g.stroke();
+        label(E[e].label + (d.router === e ? "  ← router's choice" : ""), gateX + 130, laneY[e] - 12,
+          on ? col[e] : C.muted, "left", 13, on ? "700" : "");
+      });
+      // the router gate flips to its engine
+      const flip = WR.ease(WR.seg(t, 0.12, tGate));
+      const ang = (d.router === "adaptive" ? 1 : -1) * 0.55 * flip;
+      g.save(); g.translate(gateX, midY); g.rotate(ang);
+      g.fillStyle = C.amber; g.fillRect(0, -3, 46, 6); g.restore();
+      g.fillStyle = C.amber; g.beginPath(); g.arc(gateX, midY, 9, 0, 7); g.fill();
+      label(d.forced ? "forced engine" : "router", gateX, midY + 30, C.amber, "center", 12, "700");
+      // the GPU box: glows while the batch runs, with a progress bar for the measured time
+      const run = WR.seg(t, tGpu0, tGpu1);
+      const y0 = laneY[used] - 26;
+      g.fillStyle = run > 0 && run < 1 ? "rgba(94,234,212,.16)" : "rgba(255,255,255,.05)";
+      g.strokeStyle = run > 0 && run < 1 ? col[used] : "rgba(255,255,255,.2)"; g.lineWidth = 2;
+      g.fillRect(gpuX0, y0, gpuX1 - gpuX0, 52); g.strokeRect(gpuX0, y0, gpuX1 - gpuX0, 52);
+      label("GPU", (gpuX0 + gpuX1) / 2, y0 - 6, C.ink, "center", 12, "700");
+      g.fillStyle = col[used]; g.fillRect(gpuX0, y0 + 52, (gpuX1 - gpuX0) * run, 4);
+      if (run > 0) label(`${WR.ms(E[used].ms * run)}`, (gpuX0 + gpuX1) / 2, y0 + 72, col[used], "center", 13, "700");
+      // the dots
+      let answered = 0;
+      for (let i = 0; i < n; i++) {
+        const start = 0.18 * (i / n) * 0.9;                     // staggered arrivals
+        const p = WR.seg(t, start, start + 0.24);
+        if (p <= 0) continue;
+        const jy = (rnd(i, 1) - 0.5) * 34, jx = (rnd(i, 2) - 0.5) * 18;
+        let x, y, c = "rgba(230,237,247,.85)";
+        if (t < tGpu0) {                                          // walk to the gate, then into the GPU
+          x = 14 + (gateX - 20) * WR.ease(p) + jx * 0.3;
+          y = midY + jy;
+          if (t > tGate) {
+            const q = WR.seg(t, tGate, tGpu0);
+            x = gateX + (gpuX0 + 6 + rnd(i, 3) * (gpuX1 - gpuX0 - 12) - gateX) * WR.ease(q);
+            y = midY + (laneY[used] - midY) * WR.ease(q) + jy * (1 - q) + (rnd(i, 4) - 0.5) * 40 * q;
+          }
+        } else if (t < tGpu1) {                                   // waiting in the batch
+          x = gpuX0 + 6 + rnd(i, 3) * (gpuX1 - gpuX0 - 12);
+          y = laneY[used] + (rnd(i, 4) - 0.5) * 40;
+        } else {                                                  // answered: leave to the right
+          const q = t >= 1 ? 1 : WR.ease(WR.seg(t, tGpu1 + 0.1 * rnd(i, 5), tGpu1 + 0.1 * rnd(i, 5) + 0.1));
+          x = gpuX0 + 6 + rnd(i, 3) * (gpuX1 - gpuX0 - 12) + (exitX - gpuX1) * q;
+          y = laneY[used] + (rnd(i, 4) - 0.5) * 40;
+          c = q > 0 ? col[used] : c;
+          if (q >= 1) answered++;
+        }
+        g.fillStyle = c; g.beginPath(); g.arc(x, y, 2.6, 0, 7); g.fill();
+      }
+      label(`${WR.fmt(d.n)} users${d.per_dot > 1 ? ` (1 dot = ${d.per_dot})` : ""}`, 14, midY - 34, C.ink, "left", 13, "700");
+      label(`answered ${WR.fmt(Math.min(d.n, answered * d.per_dot))}`, exitX, laneY[used] + 40, col[used], "right", 13, "700");
+      // both engines on the same batch: time bars (shorter = faster)
+      const bt = WR.seg(t, tGpu0, 1), bx = 150, bw = w - bx - 160;
+      ["plain", "adaptive"].forEach((e, k) => {
+        const y = 262 + k * 40, full = E[e].ms / slowest, p = Math.min(bt / Math.max(full, 1e-9), 1) * full;
+        label(E[e].label, bx - 10, y + 15, e === used ? col[e] : C.muted, "right", 13, e === used ? "700" : "");
+        g.fillStyle = "rgba(255,255,255,.06)"; g.fillRect(bx, y, bw, 20);
+        g.fillStyle = col[e]; g.globalAlpha = e === used ? 1 : 0.55; g.fillRect(bx, y, bw * p, 20); g.globalAlpha = 1;
+        label(`${WR.ms(E[e].ms * Math.min(bt / Math.max(full, 1e-9), 1))}  ·  ${WR.fmt(E[e].qps * (bt >= full ? 1 : 0))} q/s`,
+          bx + bw + 8, y + 15, C.ink, "left", 12, "600");
+      });
+      label("same batch, both engines (shorter is faster)", bx, 250, C.muted, "left", 12);
+      if (t >= 1) {
+        const f = E[other].ms / E[used].ms;
+        const verdict = f >= 1
+          ? `${E[used].label} served this batch ${f.toFixed(2)}× faster than ${E[other].label}`
+          : `${E[other].label} would have been ${(1 / f).toFixed(2)}× faster for this batch`;
+        label(verdict, 14, H - 14, f >= 1 ? C.teal : C.amber, "left", 15, "700");
+        if (d.crossover) label(`measured crossover: adaptive IVF from ${WR.fmt(d.crossover)} users`, w - 14, H - 14, C.muted, "right", 12);
+      }
+    });
+  };
 })();

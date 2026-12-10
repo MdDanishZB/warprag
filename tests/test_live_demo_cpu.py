@@ -1040,6 +1040,26 @@ def test_race_payload():
     assert W.race_payload(rows, "lat_p50_ms", 7, done=True)["rows"][0]["v"] == 0.3
 
 
+# ------------------------------------------------------------------ UI-5: the crowd and the router
+def test_crowd_payload_scales_dots_and_keeps_both_engines():
+    from app import widgets as W
+    r = Router(_sweep())
+
+    def run(n, mode="auto"):
+        c = r.choose(n)
+        res = {e: {"batch_ms": v["batch_ms"], "qps": v["qps"], "recall10": v["recall10"]} for e, v in c["estimates"].items()}
+        return {"n": n, "mode": mode, "used": c["engine"] if mode == "auto" else mode, "router": c["engine"],
+                "results": res, "crossover": r.crossover()}
+    small = W.crowd_payload(run(16))
+    assert small["dots"] == 16 and small["per_dot"] == 1 and small["used"] == "plain" and not small["forced"]
+    big = W.crowd_payload(run(4096))
+    assert big["per_dot"] == 12 and big["dots"] * big["per_dot"] >= 4096 and big["dots"] <= W.CROWD_DOTS
+    assert big["used"] == "adaptive" and big["engines"]["adaptive"]["ms"] < big["engines"]["plain"]["ms"]
+    forced = W.crowd_payload(run(4096, "plain"))
+    assert forced["forced"] and forced["used"] == "plain" and forced["router"] == "adaptive"
+    assert forced["engines"]["plain"]["label"] == "normal IVF" and forced["crossover"] == 64
+
+
 # ------------------------------------------------------------------ plain-script runner
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
