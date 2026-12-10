@@ -706,6 +706,9 @@ class _WarmLab:
         self.built.append(e)
         return {"generate_ms": 0.0}
 
+    def map_layout(self):
+        return {"cxy": np.zeros((256, 2)), "sample": np.arange(4000)}
+
     def explain(self, q, lam=None):
         if self.fail_explain:
             raise RuntimeError("kernel launch failed")

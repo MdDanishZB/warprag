@@ -91,6 +91,11 @@ def warm_up(lab, quick: bool = False) -> list[Check]:
                 + ("matches the kernel" if x["decision_matches"] else "differs from the kernel (float tie)"))
     checks.append(_run("Adaptive search explorer", explorer))
 
+    def semantic_map():
+        lay = lab.map_layout()
+        return OK, f"{len(lay['cxy'])} groups laid out, {len(lay['sample']):,} passages drawn"
+    checks.append(_run("Semantic map", semantic_map))
+
     def router():
         r = lab.router()
         if r is None:

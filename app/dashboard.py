@@ -7,6 +7,9 @@
 Seven tabs in presentation order: Ask WarpRAG, Try adaptive search (live explorer), Your documents,
 Benchmark race, Inside the GPU, Adaptive IVF (Contribution C), Many users (router). Charts from saved
 results need no GPU (--offline); the live tabs replay a recorded snapshot (app/snapshot.py) where one exists.
+
+The animated panels are app/widgets.py (data) + app/static/warprag.js (canvas renderers), loaded with
+launch(head=W.head()); every animation replays real measurements from the call that produced them.
 """
 from __future__ import annotations
 
@@ -727,7 +730,7 @@ def build_app(lab, saved: Saved):
                                        "several-fold; it is still the price a single query pays."))
                     with gr.Tab("Round 2 on the GPU"):
                         ad_tl_cards = gr.HTML()
-                        ad_tl = gr.Plot(show_label=False)
+                        ad_tl = W.widget("smplayer", height=470)
 
                 def default_effort(a):
                     lams, target = adaptive_lams(a), a.model.get("lam_recall95")
@@ -748,9 +751,10 @@ def build_app(lab, saved: Saved):
                     hist = C.adaptive_lists_hist(a, hh.get("plain_nprobe"), hh.get("gain_recall"))
                     stages = C.adaptive_stages(a.profile) if a.profile is not None else C.empty("no profile")
                     if a.timeline:
-                        tl = C.timeline_pair(a.timeline["naive"], a.timeline["chunked"],
-                                             f"Round 2 of the adaptive search · {a.label.split(' (')[0]} · batch 64 "
-                                             "· every question has its own budget")
+                        tl = W.payload(W.timeline_payload(
+                            a.timeline["naive"], a.timeline["chunked"],
+                            f"round 2 of the adaptive search · {a.label.split(' (')[0]} · batch 64 · "
+                            "every question has its own budget"))
                         r2, sk = hh.get("round2_ms", {}), hh.get("round2_skew", {})
                         tl_cards = T.cards([
                             T.stat_card(f"{sk.get('naive', 0):.1f}× → {sk.get('chunked', 0):.1f}×",
@@ -760,7 +764,7 @@ def build_app(lab, saved: Saved):
                                         "(naive → chunked)", "the GPU's block scheduler already hides the imbalance",
                                         T.WARN, "ms")])
                     else:
-                        tl, tl_cards = C.empty("no round-2 timeline"), ""
+                        tl, tl_cards = "", T.note("No round-2 timeline saved for this dataset.")
                     return (adaptive_cards(hh), adaptive_table(a), gr.update(maximum=len(adaptive_lams(a)), value=eff),
                             info, qfig, C.adaptive_recall_cost(a), hist, stages, tl_cards, tl)
 

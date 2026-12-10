@@ -301,13 +301,17 @@ computed from the CSVs, so a re-run updates the whole dashboard.
 
 | Tab | What it shows |
 |---|---|
-| Ask WarpRAG | a question answered from Wikipedia with numbered, cited sources; engine toggle (incl. adaptive IVF); per passage: also in exact search?, which IVF group; an Amdahl bar; every engine on the same question |
-| Try adaptive search | any question through adaptive IVF, live: predicted vs true neighbours per group, the budget, the exact-search oracle, vectors avoided vs normal IVF, and a check that the explanation matches the GPU kernel's decision; λ slider |
+| Ask WarpRAG | a question answered from Wikipedia, **streamed stage by stage** (embed → GPU search → answer written word by word) with real timings and a time-split bar (Amdahl); numbered, cited sources; per passage: also in exact search?, which IVF group; engine toggle (incl. adaptive IVF); every engine on the same question |
+| Try adaptive search | any question through adaptive IVF, live, as a **slow-motion replay of the GPU's decision** (round 1, predicted neighbours per group, the cost rule's budget, round 2, the truth from exact search, the oracle, vectors saved) next to a **semantic map** of the IVF groups where the question lands; check that the replay matches the GPU kernel's decision; λ slider |
 | Your documents | a preloaded book library (`python -m rag.library build`) or a live upload (PDF/TXT/MD), searched exactly on the GPU; answers cite book and page |
-| Benchmark race | CPU vs PyTorch vs FAISS vs our kernels on the RAG corpus, bars streaming in as each engine finishes; the full SIFT1M charts below |
-| Inside the GPU | naive vs chunked SM timelines with a time-cursor slider and the idle tail shaded (saved SIFT1M or live on the corpus) |
-| Adaptive IVF | Contribution C: equal-recall cards and table, a λ knob over the recall/throughput curve, lists per question, time per stage, the round-2 SM timeline; Wikipedia corpus or SIFT1M |
-| Many users (router) | 1–4,096 simulated users (SQuAD test questions) as one GPU batch; both engines run, the router picks normal or adaptive IVF from a measured sweep (`python -m bench.router_sweep`) |
+| Benchmark race | CPU vs PyTorch vs FAISS vs our kernels on the RAG corpus, **animated bars** arriving as each engine finishes, winner crowned; the full SIFT1M charts below |
+| Inside the GPU | **playback of the real per-block SM clocks** of the naive and chunked scans (40 lanes, finish lines, idle tail, scrub bar); saved SIFT1M or live on the corpus |
+| Adaptive IVF | Contribution C: equal-recall cards and table, a λ knob over the recall/throughput curve, lists per question, time per stage, round-2 SM playback; Wikipedia corpus or SIFT1M |
+| Many users (router) | 1–4,096 simulated users (SQuAD test questions) as one GPU batch, **animated**: users reach the router gate, which flips to its engine, wait in the GPU for the measured batch time, and leave answered; both engines' times race; the router picks from a measured sweep (`python -m bench.router_sweep`) |
+
+**Animations.** `app/widgets.py` + `app/static/warprag.js`: Gradio 6 HTML components that replay the JSON
+each handler returns on a canvas (no CDN, works offline). Every animation replays real data from the GPU
+call that just ran and is labelled as a slow-motion replay where the real event is faster than the eye.
 
 **Modes.**
 - **Live** (`python -m app.dashboard --share`, Kaggle T4): everything runs on the GPU. Add `--no-llm` if memory is tight.

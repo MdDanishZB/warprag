@@ -128,6 +128,22 @@
   /** Called by every widget (app/widgets.py) when its value changes. */
   WR.render = (kind, el, data) => {
     const box = el.querySelector(".wr-widget") || el;
+    // a widget in a hidden tab has no width yet: draw it when it first becomes visible
+    if (!box.clientWidth) {
+      box._wrPending = [kind, el, data];
+      if (!box._wrObs && window.ResizeObserver) {
+        box._wrObs = new ResizeObserver(() => {
+          if (box.clientWidth && box._wrPending) {
+            const p = box._wrPending;
+            box._wrPending = null;
+            WR.render(...p);
+          }
+        });
+        box._wrObs.observe(box);
+      }
+      return;
+    }
+    box._wrPending = null;
     const fn = WR.renderers[kind];
     if (!fn) {
       box.textContent = `(no renderer for ${kind})`;
